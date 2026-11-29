@@ -26,6 +26,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_flac.h -o main/dr_flac.h
           rm -rf /tmp/codec-helix
           git clone --depth 1 https://github.com/pschatzmann/codec-helix.git /tmp/codec-helix
+          cp /tmp/codec-helix/src/*.h main/helix_aac/ 2>/dev/null || true
           cp /tmp/codec-helix/src/libhelix-aac/*.c main/helix_aac/
           cp /tmp/codec-helix/src/libhelix-aac/*.h main/helix_aac/
           cp /tmp/codec-helix/src/utils/*.c main/helix_aac/ 2>/dev/null || true
