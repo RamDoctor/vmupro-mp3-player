@@ -43,22 +43,31 @@ jobs:
                   break
           PYEOF
 
-      - name: Build MP3Player.vmupack
+      - name: Build MP3Player and NoRTC fallback
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
           mkdir -p out
+          chmod +x pack.sh
+
+          # 1. Main build (with offline clock_gettime)
           rm -f sdkconfig
           idf.py set-target esp32s3
           idf.py build
-          echo "=== LIBMAIN SYMBOLS ==="
-          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
-          chmod +x pack.sh
           ./pack.sh
           cp mp3_player.vmupack out/MP3Player.vmupack
 
-      - name: Upload MP3Player .vmupack
+          # 2. Fallback build (no clock_gettime)
+          rm -rf build sdkconfig mp3_player.vmupack
+          sed -i 's/-DNDEBUG/-DNDEBUG -DNO_CLOCK_GETTIME/' main/CMakeLists.txt
+          sed -i 's/"MP3 Player"/"MP3 Player Safe"/' metadata.json
+          idf.py set-target esp32s3
+          idf.py build
+          ./pack.sh
+          cp mp3_player.vmupack out/MP3Player_NoRTC.vmupack
+
+      - name: Upload MP3Player .vmupack files
         uses: actions/upload-artifact@v4
         with:
           name: mp3-player-vmupack
-          path: "out/MP3Player.vmupack"
+          path: "out/*.vmupack"
