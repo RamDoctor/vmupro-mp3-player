@@ -241,10 +241,24 @@ static void reset_shuffle_bag(void) {
 
 static size_t io_read_cb(void *u, void *buf, size_t bytes) { return fread(buf, 1, bytes, (FILE *)u); }
 static drflac_bool32 flac_seek_cb(void *u, int off, drflac_seek_origin org) {
-    return (fseek((FILE *)u, off, (org == drflac_seek_origin_start) ? SEEK_SET : SEEK_CUR) == 0) ? DRFLAC_TRUE : DRFLAC_FALSE;
+    int w = (org == drflac_seek_origin_start) ? SEEK_SET : ((org == drflac_seek_origin_current) ? SEEK_CUR : SEEK_END);
+    return (fseek((FILE *)u, off, w) == 0) ? DRFLAC_TRUE : DRFLAC_FALSE;
+}
+static drflac_bool32 flac_tell_cb(void *u, drflac_int64 *pCur) {
+    long pos = ftell((FILE *)u);
+    if (pos < 0) return DRFLAC_FALSE;
+    *pCur = (drflac_int64)pos;
+    return DRFLAC_TRUE;
 }
 static drwav_bool32 wav_seek_cb(void *u, int off, drwav_seek_origin org) {
-    return (fseek((FILE *)u, off, (org == drwav_seek_origin_start) ? SEEK_SET : SEEK_CUR) == 0) ? DRWAV_TRUE : DRWAV_FALSE;
+    int w = (org == drwav_seek_origin_start) ? SEEK_SET : ((org == drwav_seek_origin_current) ? SEEK_CUR : SEEK_END);
+    return (fseek((FILE *)u, off, w) == 0) ? DRWAV_TRUE : DRWAV_FALSE;
+}
+static drwav_bool32 wav_tell_cb(void *u, drwav_int64 *pCur) {
+    long pos = ftell((FILE *)u);
+    if (pos < 0) return DRWAV_FALSE;
+    *pCur = (drwav_int64)pos;
+    return DRWAV_TRUE;
 }
 
 static void sync_net_clock_once(void) {
@@ -373,12 +387,12 @@ static bool open_track(const char *path) {
         g_audio_start = skip_id3v2(g_fp); g_file_pos = g_audio_start;
         mp3dec_init(g_dec); g_sample_hz = 44100; g_bitrate = 128;
     } else if (fmt == FMT_FLAC) {
-        g_flac = drflac_open(io_read_cb, flac_seek_cb, g_fp, NULL);
+        g_flac = drflac_open(io_read_cb, flac_seek_cb, flac_tell_cb, g_fp, NULL);
         if (!g_flac) { close_track(); return false; }
         g_sample_hz = (int)g_flac->sampleRate; g_channels = (int)g_flac->channels;
         g_total_pcm_frames = g_flac->totalPCMFrameCount; g_cur_pcm_frame = 0;
     } else if (fmt == FMT_WAV) {
-        if (!drwav_init(&g_wav, io_read_cb, wav_seek_cb, g_fp, NULL)) { close_track(); return false; }
+        if (!drwav_init(&g_wav, io_read_cb, wav_seek_cb, wav_tell_cb, g_fp, NULL)) { close_track(); return false; }
         g_sample_hz = (int)g_wav.sampleRate; g_channels = (int)g_wav.channels;
         g_total_pcm_frames = g_wav.totalPCMFrameCount; g_cur_pcm_frame = 0;
     }
