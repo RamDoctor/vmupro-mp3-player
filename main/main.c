@@ -8,7 +8,7 @@
 #include <sys/time.h>
 #include <netinet/in.h>
 
-/* --- Local implementations for symbols not exported by VMUPro OS --- */
+/* --- Local helpers for symbols not exported by VMUPro OS --- */
 uint64_t __udivdi3(uint64_t n, uint64_t d) {
     if (d == 0) return 0;
     uint64_t q = 0, r = 0;
@@ -17,6 +17,31 @@ uint64_t __udivdi3(uint64_t n, uint64_t d) {
         if (r >= d) { r -= d; q |= (1ULL << i); }
     }
     return q;
+}
+uint64_t __umoddi3(uint64_t n, uint64_t d) {
+    if (d == 0) return 0;
+    uint64_t r = 0;
+    for (int i = 63; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1ULL);
+        if (r >= d) r -= d;
+    }
+    return r;
+}
+int64_t __divdi3(int64_t n, int64_t d) {
+    if (d == 0) return 0;
+    bool neg = ((n < 0) != (d < 0));
+    uint64_t un = (n < 0) ? (uint64_t)(-(n + 1)) + 1ULL : (uint64_t)n;
+    uint64_t ud = (d < 0) ? (uint64_t)(-(d + 1)) + 1ULL : (uint64_t)d;
+    uint64_t uq = __udivdi3(un, ud);
+    return neg ? -(int64_t)uq : (int64_t)uq;
+}
+int64_t __moddi3(int64_t n, int64_t d) {
+    if (d == 0) return 0;
+    bool neg = (n < 0);
+    uint64_t un = (n < 0) ? (uint64_t)(-(n + 1)) + 1ULL : (uint64_t)n;
+    uint64_t ud = (d < 0) ? (uint64_t)(-(d + 1)) + 1ULL : (uint64_t)d;
+    uint64_t ur = __umoddi3(un, ud);
+    return neg ? -(int64_t)ur : (int64_t)ur;
 }
 float __divsf3(float a, float b) {
     union { float f; uint32_t u; } ua = { .f = a }, ub = { .f = b };
@@ -41,11 +66,48 @@ void *memmove(void *dst, const void *src, size_t n) {
     else if (d > s) { for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1]; }
     return dst;
 }
+int strncmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) return (unsigned char)a[i] - (unsigned char)b[i];
+        if (!a[i]) return 0;
+    }
+    return 0;
+}
+#ifdef ENABLE_OGG
+void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *)) {
+    uint8_t *b = (uint8_t *)base;
+    for (size_t i = 1; i < nmemb; i++) {
+        for (size_t j = i; j > 0 && compar(b + (j - 1) * size, b + j * size) > 0; j--) {
+            uint8_t *p1 = b + (j - 1) * size, *p2 = b + j * size;
+            for (size_t k = 0; k < size; k++) { uint8_t t = p1[k]; p1[k] = p2[k]; p2[k] = t; }
+        }
+    }
+}
+#endif
 
 #define MINIMP3_ONLY_MP3
 #define MINIMP3_NO_SIMD
 #define MINIMP3_IMPLEMENTATION
 #include "minimp3.h"
+
+#define DR_FLAC_NO_STDIO
+#define DR_FLAC_NO_OGG
+#define DR_FLAC_NO_CRC
+#define DR_FLAC_NO_SIMD
+#define DR_FLAC_NO_WCHAR
+#define DR_FLAC_IMPLEMENTATION
+#include "dr_flac.h"
+
+#define DR_WAV_NO_STDIO
+#define DR_WAV_NO_WCHAR
+#define DR_WAV_IMPLEMENTATION
+#include "dr_wav.h"
+
+#ifdef ENABLE_OGG
+#define STB_VORBIS_NO_PUSHDATA_API
+#include "stb_vorbis.c"
+#endif
+
 #include "vmupro_sdk.h"
 
 #define MP3_ROOT "/sdcard/mp3"
@@ -54,9 +116,11 @@ void *memmove(void *dst, const void *src, size_t n) {
 #define PATH_MAX_LEN 200
 #define HIST_MAX 32
 #define IN_BUF_SIZE 16384
+#define PCM_CHUNK 1024
 #define OUT_HZ 44100
 #define TZ_OFFSET_HOURS -5
 
+enum { FMT_NONE = 0, FMT_MP3, FMT_FLAC, FMT_WAV, FMT_OGG };
 enum {
     P0_REW = 0, P0_PLAY, P0_FWD, P0_SUB,
     P0_PREV,    P0_NONE, P0_NEXT, P0_EXIT,
@@ -65,22 +129,25 @@ enum {
 };
 
 static mp3dec_t *g_dec = NULL;
+static drflac *g_flac = NULL;
+static drwav g_wav;
+#ifdef ENABLE_OGG
+static stb_vorbis *g_ogg = NULL;
+#endif
 static uint8_t *g_in_buf = NULL;
-static int16_t *g_pcm_frame = NULL;
-static int16_t *g_mono_buf = NULL;
-static int16_t *g_resamp_buf = NULL;
+static int16_t *g_pcm_frame = NULL, *g_mono_buf = NULL, *g_resamp_buf = NULL;
 static char (*g_tracks)[PATH_MAX_LEN] = NULL;
 static uint8_t g_shuf_played[MAX_TRACKS];
 static int g_hist[HIST_MAX];
-static int g_hist_len = 0;
-static int g_track_cnt = 0, g_track_idx = -1;
+static int g_hist_len = 0, g_track_cnt = 0, g_track_idx = -1;
 
 static FILE *g_fp = NULL;
-static char g_cur_path[PATH_MAX_LEN] = "";
-static char g_cur_name[128] = "No track loaded";
+static int g_fmt = FMT_NONE, g_channels = 2;
+static char g_cur_path[PATH_MAX_LEN] = "", g_cur_name[128] = "No track loaded";
 static size_t g_file_size = 0;
 static long g_audio_start = 0, g_file_pos = 0;
 static int g_in_len = 0, g_in_pos = 0;
+static uint64_t g_total_pcm_frames = 0, g_cur_pcm_frame = 0;
 
 static bool g_playing = false, g_paused = false, g_loop = false, g_folder_loop = false, g_shuffle = false;
 static bool g_running = true, g_sleeping = false, g_ui_dirty = true, g_mode_combo_used = false;
@@ -90,25 +157,11 @@ static int g_sample_hz = 44100, g_bitrate = 128;
 static uint64_t g_bitrate_sum = 0;
 static uint32_t g_frame_cnt = 0, g_samples_fed = 0, g_phase = 0, g_rng = 0x12345678U;
 static int16_t g_prev_sample = 0;
-static uint64_t g_last_ui_us = 0, g_last_mode_us = 0, g_audio_clock_start_us = 0, g_vol_show_until_us = 0;
-static uint64_t g_last_sleep_chk_us = 0;
-
+static uint64_t g_last_ui_us = 0, g_last_mode_us = 0, g_audio_clock_start_us = 0, g_vol_show_until_us = 0, g_last_sleep_chk_us = 0;
 static bool g_has_net_clock = false;
 static int32_t g_net_day_sec = 0;
 static uint64_t g_net_sync_us = 0;
 
-static uint32_t next_rand(void) {
-    g_rng ^= (uint32_t)(vmupro_get_time_us() & 0xFFFFU);
-    g_rng ^= g_rng << 13;
-    g_rng ^= g_rng >> 17;
-    g_rng ^= g_rng << 5;
-    return g_rng;
-}
-static bool ends_with_mp3(const char *s, size_t len) {
-    if (len < 4) return false;
-    const char *e = s + len - 4;
-    return e[0] == '.' && (e[1] == 'm' || e[1] == 'M') && (e[2] == 'p' || e[2] == 'P') && e[3] == '3';
-}
 static int my_strcasecmp(const char *a, const char *b) {
     while (*a && *b) {
         char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
@@ -141,13 +194,26 @@ static const char *my_strcasestr(const char *hay, const char *needle) {
     }
     return NULL;
 }
+static int detect_format(const char *s, size_t len) {
+    if (len >= 4 && my_strncasecmp(s + len - 4, ".mp3", 4) == 0) return FMT_MP3;
+    if (len >= 5 && my_strncasecmp(s + len - 5, ".flac", 5) == 0) return FMT_FLAC;
+    if (len >= 4 && my_strncasecmp(s + len - 4, ".wav", 4) == 0) return FMT_WAV;
+#ifdef ENABLE_OGG
+    if (len >= 4 && my_strncasecmp(s + len - 4, ".ogg", 4) == 0) return FMT_OGG;
+#endif
+    return FMT_NONE;
+}
+static uint32_t next_rand(void) {
+    g_rng ^= (uint32_t)(vmupro_get_time_us() & 0xFFFFU);
+    g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5;
+    return g_rng;
+}
 static bool in_same_folder(const char *cand, const char *cur) {
     if (!cur || !cur[0]) return true;
     const char *sl = strrchr(cur, '/');
     if (!sl) return true;
     size_t dlen = (size_t)(sl - cur + 1);
-    if (my_strncasecmp(cand, cur, dlen) != 0) return false;
-    return strrchr(cand + dlen, '/') == NULL;
+    return my_strncasecmp(cand, cur, dlen) == 0 && strrchr(cand + dlen, '/') == NULL;
 }
 static void normalize_path(const char *in, char *out, size_t sz) {
     size_t j = 0;
@@ -167,13 +233,18 @@ static void draw_box_outline(int x1, int y1, int x2, int y2, vmupro_color_t col)
     vmupro_draw_fill_rect(x1, y1, x1 + 1, y2, col);
     vmupro_draw_fill_rect(x2 - 1, y1, x2, y2, col);
 }
-static void reset_audio_clock(void) {
-    g_audio_clock_start_us = vmupro_get_time_us();
-    g_samples_fed = 0;
-}
+static void reset_audio_clock(void) { g_audio_clock_start_us = vmupro_get_time_us(); g_samples_fed = 0; }
 static void reset_shuffle_bag(void) {
     memset(g_shuf_played, 0, sizeof(g_shuf_played));
     if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
+}
+
+static size_t io_read_cb(void *u, void *buf, size_t bytes) { return fread(buf, 1, bytes, (FILE *)u); }
+static drflac_bool32 flac_seek_cb(void *u, int off, drflac_seek_origin org) {
+    return (fseek((FILE *)u, off, (org == drflac_seek_origin_start) ? SEEK_SET : SEEK_CUR) == 0) ? DRFLAC_TRUE : DRFLAC_FALSE;
+}
+static drwav_bool32 wav_seek_cb(void *u, int off, drwav_seek_origin org) {
+    return (fseek((FILE *)u, off, (org == drwav_seek_origin_start) ? SEEK_SET : SEEK_CUR) == 0) ? DRWAV_TRUE : DRWAV_FALSE;
 }
 
 static void sync_net_clock_once(void) {
@@ -204,7 +275,6 @@ static void sync_net_clock_once(void) {
     }
     close(sock);
 }
-
 static void get_clock_str(char *out, size_t max_len) {
     if (!g_has_net_clock) { vmupro_snprintf(out, max_len, "--:--"); return; }
     uint32_t ms = (uint32_t)((vmupro_get_time_us() - g_net_sync_us) >> 10);
@@ -224,22 +294,17 @@ static void parse_index_file(const char *ppath) {
     if (!f) return;
     char *buf = (char *)malloc(sz + 1);
     if (buf) {
-        size_t n = fread(buf, 1, sz, f);
-        buf[n] = '\0';
-        const char *p = buf;
-        char norm[PATH_MAX_LEN];
+        size_t n = fread(buf, 1, sz, f); buf[n] = '\0';
+        const char *p = buf; char norm[PATH_MAX_LEN];
         while (*p && g_track_cnt < MAX_TRACKS) {
             const char *nl = p;
             while (*nl && *nl != '\n' && *nl != '\r') nl++;
             size_t ll = (size_t)(nl - p);
-            if (ll > 0 && ll < PATH_MAX_LEN && ends_with_mp3(p, ll)) {
-                char tmp[PATH_MAX_LEN];
-                memcpy(tmp, p, ll); tmp[ll] = '\0';
+            if (ll > 0 && ll < PATH_MAX_LEN && detect_format(p, ll) != FMT_NONE) {
+                char tmp[PATH_MAX_LEN]; memcpy(tmp, p, ll); tmp[ll] = '\0';
                 normalize_path(tmp, norm, sizeof(norm));
                 bool dup = false;
-                for (int k = 0; k < g_track_cnt; k++) {
-                    if (my_strcasecmp(g_tracks[k], norm) == 0) { dup = true; break; }
-                }
+                for (int k = 0; k < g_track_cnt; k++) if (my_strcasecmp(g_tracks[k], norm) == 0) { dup = true; break; }
                 if (!dup) { memcpy(g_tracks[g_track_cnt], norm, strlen(norm) + 1); g_track_cnt++; }
             }
             p = *nl ? nl + 1 : nl;
@@ -249,11 +314,9 @@ static void parse_index_file(const char *ppath) {
     }
     fclose(f);
 }
-
 static void load_playlist_from_index(void) {
     if (!g_tracks) return;
-    g_track_cnt = 0;
-    char ppath[128];
+    g_track_cnt = 0; char ppath[128];
     for (int pg = 1; pg <= 32 && g_track_cnt < MAX_TRACKS; pg++) {
         if (pg == 1) vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files.txt", INDEX_DIR);
         else vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files_%d.txt", INDEX_DIR, pg);
@@ -264,124 +327,117 @@ static void load_playlist_from_index(void) {
     if (g_track_cnt == 0) parse_index_file("/sdcard/mp3/playlist.txt");
     reset_shuffle_bag();
 }
-
 static void sync_track_idx(const char *path) {
-    char norm[PATH_MAX_LEN];
-    normalize_path(path, norm, sizeof(norm));
+    char norm[PATH_MAX_LEN]; normalize_path(path, norm, sizeof(norm));
     g_track_idx = -1;
     for (int i = 0; i < g_track_cnt; i++) {
-        if (my_strcasecmp(g_tracks[i], norm) == 0) {
-            g_track_idx = i;
-            g_shuf_played[i] = 1;
-            return;
-        }
+        if (my_strcasecmp(g_tracks[i], norm) == 0) { g_track_idx = i; g_shuf_played[i] = 1; return; }
     }
 }
 
 static void close_track(void) {
+    if (g_flac) { drflac_close(g_flac); g_flac = NULL; }
+    if (g_fmt == FMT_WAV) drwav_uninit(&g_wav);
+#ifdef ENABLE_OGG
+    if (g_ogg) { stb_vorbis_close(g_ogg); g_ogg = NULL; }
+#endif
     if (g_fp) { fclose(g_fp); g_fp = NULL; }
     vmupro_audio_clear_ring_buffer();
-    g_playing = false; g_paused = false;
-    g_in_len = 0; g_in_pos = 0;
-    g_samples_fed = 0; g_phase = 0; g_prev_sample = 0;
-    g_bitrate_sum = 0; g_frame_cnt = 0;
+    g_fmt = FMT_NONE; g_playing = false; g_paused = false;
+    g_in_len = 0; g_in_pos = 0; g_samples_fed = 0; g_phase = 0; g_prev_sample = 0;
+    g_bitrate_sum = 0; g_frame_cnt = 0; g_total_pcm_frames = 0; g_cur_pcm_frame = 0;
 }
-
 static long skip_id3v2(FILE *fp) {
-    uint8_t h[10];
-    fseek(fp, 0, SEEK_SET);
+    uint8_t h[10]; fseek(fp, 0, SEEK_SET);
     if (fread(h, 1, 10, fp) != 10) { fseek(fp, 0, SEEK_SET); return 0; }
     if (h[0] == 'I' && h[1] == 'D' && h[2] == '3') {
-        long sz = ((long)(h[6] & 0x7F) << 21) | ((long)(h[7] & 0x7F) << 14) |
-                  ((long)(h[8] & 0x7F) << 7)  |  (long)(h[9] & 0x7F);
+        long sz = ((long)(h[6] & 0x7F) << 21) | ((long)(h[7] & 0x7F) << 14) | ((long)(h[8] & 0x7F) << 7) | (long)(h[9] & 0x7F);
         fseek(fp, 10 + sz, SEEK_SET);
         return 10 + sz;
     }
-    fseek(fp, 0, SEEK_SET);
-    return 0;
+    fseek(fp, 0, SEEK_SET); return 0;
 }
 
 static bool open_track(const char *path) {
     close_track();
     if (!path || !path[0]) return false;
-    char norm[PATH_MAX_LEN];
-    normalize_path(path, norm, sizeof(norm));
+    char norm[PATH_MAX_LEN]; normalize_path(path, norm, sizeof(norm));
+    int fmt = detect_format(norm, strlen(norm));
+    if (fmt == FMT_NONE) return false;
     size_t fsz = vmupro_get_file_size(norm);
     FILE *fp = fopen(norm, "rb");
     if (!fp || fsz == (size_t)-1) { if (fp) fclose(fp); return false; }
 
-    g_fp = fp; g_file_size = fsz;
+    g_fp = fp; g_file_size = fsz; g_fmt = fmt;
+    if (fmt == FMT_MP3) {
+        g_audio_start = skip_id3v2(g_fp); g_file_pos = g_audio_start;
+        mp3dec_init(g_dec); g_sample_hz = 44100; g_bitrate = 128;
+    } else if (fmt == FMT_FLAC) {
+        g_flac = drflac_open(io_read_cb, flac_seek_cb, g_fp, NULL);
+        if (!g_flac) { close_track(); return false; }
+        g_sample_hz = (int)g_flac->sampleRate; g_channels = (int)g_flac->channels;
+        g_total_pcm_frames = g_flac->totalPCMFrameCount; g_cur_pcm_frame = 0;
+    } else if (fmt == FMT_WAV) {
+        if (!drwav_init(&g_wav, io_read_cb, wav_seek_cb, g_fp, NULL)) { close_track(); return false; }
+        g_sample_hz = (int)g_wav.sampleRate; g_channels = (int)g_wav.channels;
+        g_total_pcm_frames = g_wav.totalPCMFrameCount; g_cur_pcm_frame = 0;
+    }
+#ifdef ENABLE_OGG
+    else if (fmt == FMT_OGG) {
+        int err = 0; g_ogg = stb_vorbis_open_file(g_fp, 0, &err, NULL);
+        if (!g_ogg) { close_track(); return false; }
+        stb_vorbis_info vi = stb_vorbis_get_info(g_ogg);
+        g_sample_hz = (int)vi.sample_rate; g_channels = vi.channels;
+        g_total_pcm_frames = stb_vorbis_stream_length_in_samples(g_ogg); g_cur_pcm_frame = 0;
+    }
+#endif
     strncpy(g_cur_path, norm, sizeof(g_cur_path) - 1); g_cur_path[sizeof(g_cur_path) - 1] = '\0';
     strncpy(g_cur_name, base_filename(norm), sizeof(g_cur_name) - 1); g_cur_name[sizeof(g_cur_name) - 1] = '\0';
     sync_track_idx(g_cur_path);
-
-    g_audio_start = skip_id3v2(g_fp);
-    g_file_pos = g_audio_start;
-    mp3dec_init(g_dec);
     reset_audio_clock();
     g_playing = true; g_paused = false; g_ui_dirty = true;
     return true;
 }
 
 static void push_history(int idx) {
-    if (idx < 0) return;
-    if (g_hist_len > 0 && g_hist[g_hist_len - 1] == idx) return;
-    if (g_hist_len >= HIST_MAX) {
-        for (int i = 1; i < HIST_MAX; i++) g_hist[i - 1] = g_hist[i];
-        g_hist_len = HIST_MAX - 1;
-    }
+    if (idx < 0 || (g_hist_len > 0 && g_hist[g_hist_len - 1] == idx)) return;
+    if (g_hist_len >= HIST_MAX) { for (int i = 1; i < HIST_MAX; i++) g_hist[i - 1] = g_hist[i]; g_hist_len = HIST_MAX - 1; }
     g_hist[g_hist_len++] = idx;
 }
 
 static void step_track(int dir) {
     if (g_track_cnt <= 0) load_playlist_from_index();
-    if (g_track_cnt <= 0) {
-        if (g_cur_path[0]) open_track(g_cur_path);
-        return;
-    }
-
+    if (g_track_cnt <= 0) { if (g_cur_path[0]) open_track(g_cur_path); return; }
     if (g_shuffle) {
         if (dir < 0 && g_hist_len > 0) {
-            int prev_idx = g_hist[--g_hist_len];
-            if (prev_idx >= 0 && prev_idx < g_track_cnt &&
-                (!g_folder_loop || !g_cur_path[0] || in_same_folder(g_tracks[prev_idx], g_cur_path))) {
-                if (open_track(g_tracks[prev_idx])) return;
+            int p_idx = g_hist[--g_hist_len];
+            if (p_idx >= 0 && p_idx < g_track_cnt && (!g_folder_loop || !g_cur_path[0] || in_same_folder(g_tracks[p_idx], g_cur_path))) {
+                if (open_track(g_tracks[p_idx])) return;
             }
         }
         int elig[MAX_TRACKS], ecnt = 0, total_elig = 0;
         for (int i = 0; i < g_track_cnt; i++) {
             if (g_folder_loop && g_cur_path[0] && !in_same_folder(g_tracks[i], g_cur_path)) continue;
-            total_elig++;
-            if (!g_shuf_played[i] && i != g_track_idx) elig[ecnt++] = i;
+            total_elig++; if (!g_shuf_played[i] && i != g_track_idx) elig[ecnt++] = i;
         }
         if (ecnt == 0 && total_elig > 0) {
-            for (int i = 0; i < g_track_cnt; i++) {
-                if (!g_folder_loop || !g_cur_path[0] || in_same_folder(g_tracks[i], g_cur_path)) {
-                    g_shuf_played[i] = 0;
-                }
-            }
+            for (int i = 0; i < g_track_cnt; i++) if (!g_folder_loop || !g_cur_path[0] || in_same_folder(g_tracks[i], g_cur_path)) g_shuf_played[i] = 0;
             if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
-            for (int i = 0; i < g_track_cnt; i++) {
-                if (g_folder_loop && g_cur_path[0] && !in_same_folder(g_tracks[i], g_cur_path)) continue;
-                if (!g_shuf_played[i]) elig[ecnt++] = i;
-            }
+            for (int i = 0; i < g_track_cnt; i++) if ((!g_folder_loop || !g_cur_path[0] || in_same_folder(g_tracks[i], g_cur_path)) && !g_shuf_played[i]) elig[ecnt++] = i;
         }
         if (ecnt > 0) {
             push_history(g_track_idx);
             while (ecnt > 0) {
-                int r = (int)(next_rand() % (uint32_t)ecnt);
-                int idx = elig[r];
+                int r = (int)(next_rand() % (uint32_t)ecnt), idx = elig[r];
                 g_shuf_played[idx] = 1;
                 if (open_track(g_tracks[idx])) return;
                 elig[r] = elig[--ecnt];
             }
         }
     }
-
     int start = (g_track_idx >= 0) ? g_track_idx : 0;
-    for (int tries = 0; tries < g_track_cnt; tries++) {
-        int next = (start + dir * (tries + 1)) % g_track_cnt;
-        if (next < 0) next += g_track_cnt;
+    for (int t = 0; t < g_track_cnt; t++) {
+        int next = (start + dir * (t + 1)) % g_track_cnt; if (next < 0) next += g_track_cnt;
         if (g_folder_loop && g_cur_path[0] && !in_same_folder(g_tracks[next], g_cur_path)) continue;
         if (open_track(g_tracks[next])) return;
     }
@@ -389,174 +445,146 @@ static void step_track(int dir) {
 }
 
 static void seek_seconds(int delta_sec) {
-    if (!g_fp || g_file_size <= (size_t)g_audio_start) return;
+    if (!g_fp) return;
     vmupro_audio_clear_ring_buffer();
-    int kbps = (g_bitrate > 0) ? g_bitrate : 128;
-    long target = (g_file_pos - (g_in_len - g_in_pos)) + (long)delta_sec * (long)(kbps * 125);
-    if (target < g_audio_start) target = g_audio_start;
-    long max_off = (long)g_file_size - 2048L;
-    if (max_off < g_audio_start) max_off = g_audio_start;
-    if (target > max_off) target = max_off;
-
-    fseek(g_fp, target, SEEK_SET);
-    g_file_pos = target; g_in_len = 0; g_in_pos = 0; g_phase = 0; g_prev_sample = 0;
-    mp3dec_init(g_dec);
-    reset_audio_clock();
-    g_ui_dirty = true;
+    if (g_fmt == FMT_MP3) {
+        int kbps = (g_bitrate > 0) ? g_bitrate : 128;
+        long target = (g_file_pos - (g_in_len - g_in_pos)) + (long)delta_sec * (long)(kbps * 125);
+        if (target < g_audio_start) target = g_audio_start;
+        long max_off = (long)g_file_size - 2048L; if (max_off < g_audio_start) max_off = g_audio_start;
+        if (target > max_off) target = max_off;
+        fseek(g_fp, target, SEEK_SET); g_file_pos = target; g_in_len = 0; g_in_pos = 0;
+        mp3dec_init(g_dec);
+    } else {
+        int64_t tgt = (int64_t)g_cur_pcm_frame + (int64_t)delta_sec * (int64_t)g_sample_hz;
+        if (tgt < 0) tgt = 0;
+        if (g_total_pcm_frames > 0 && (uint64_t)tgt >= g_total_pcm_frames) tgt = (int64_t)g_total_pcm_frames - 1;
+        if (g_fmt == FMT_FLAC && g_flac) drflac_seek_to_pcm_frame(g_flac, (drflac_uint64)tgt);
+        else if (g_fmt == FMT_WAV) drwav_seek_to_pcm_frame(&g_wav, (drwav_uint64)tgt);
+#ifdef ENABLE_OGG
+        else if (g_fmt == FMT_OGG && g_ogg) stb_vorbis_seek(g_ogg, (unsigned int)tgt);
+#endif
+        g_cur_pcm_frame = (uint64_t)tgt;
+    }
+    g_phase = 0; g_prev_sample = 0; reset_audio_clock(); g_ui_dirty = true;
 }
 
-static bool browse_for_mp3(char *out_path) {
+static bool browse_for_audio(char *out_path) {
     if (!vmupro_folder_exists(MP3_ROOT)) vmupro_create_folder(MP3_ROOT);
     vmupro_stop_double_buffer_renderer();
-
     vmupro_emubrowser_settings_t st = vmupro_emubrowser_defaults();
-    st.title = "Select MP3";
-    st.rootPath = MP3_ROOT;
-    st.filterExtension = ".mp3,.MP3";
+    st.title = "Select Audio"; st.rootPath = MP3_ROOT;
+#ifdef ENABLE_OGG
+    st.filterExtension = ".mp3,.MP3,.flac,.FLAC,.wav,.WAV,.ogg,.OGG";
+#else
+    st.filterExtension = ".mp3,.MP3,.flac,.FLAC,.wav,.WAV";
+#endif
     st.showFiles = true; st.showFolders = true; st.showIcons = true;
-
     out_path[0] = '\0';
-    if (vmupro_emubrowser_init(st) == VMUPRO_EMUBROWSER_OK) {
-        vmupro_emubrowser_render_contents(out_path);
-    }
+    if (vmupro_emubrowser_init(st) == VMUPRO_EMUBROWSER_OK) vmupro_emubrowser_render_contents(out_path);
     vmupro_start_double_buffer_renderer();
-    reset_audio_clock();
-    g_ui_dirty = true;
+    reset_audio_clock(); g_ui_dirty = true;
     return (out_path[0] != '\0');
-}
-
-static void clear_both_buffers_black(void) {
-    vmupro_display_clear(VMUPRO_COLOR_BLACK);
-    vmupro_push_double_buffer_frame();
-    vmupro_sleep_ms(20);
-    vmupro_display_clear(VMUPRO_COLOR_BLACK);
-    vmupro_push_double_buffer_frame();
 }
 
 static void toggle_sleep(void) {
     if (!g_sleeping) {
-        uint8_t cur_b = vmupro_get_global_brightness();
-        g_saved_bright = (cur_b > 0) ? cur_b : 80;
-        clear_both_buffers_black();
-        vmupro_set_global_brightness(0);
-        g_last_sleep_chk_us = vmupro_get_time_us();
-        g_sleeping = true;
+        uint8_t cb = vmupro_get_global_brightness(); g_saved_bright = (cb > 0) ? cb : 80;
+        vmupro_display_clear(VMUPRO_COLOR_BLACK); vmupro_push_double_buffer_frame(); vmupro_sleep_ms(20);
+        vmupro_display_clear(VMUPRO_COLOR_BLACK); vmupro_push_double_buffer_frame();
+        vmupro_set_global_brightness(0); g_last_sleep_chk_us = vmupro_get_time_us(); g_sleeping = true;
     } else {
-        vmupro_set_global_brightness(g_saved_bright);
-        g_sleeping = false;
-        g_ui_dirty = true;
+        vmupro_set_global_brightness(g_saved_bright); g_sleeping = false; g_ui_dirty = true;
     }
 }
-
 static void change_volume(int delta) {
-    g_vol_pct += delta;
-    if (g_vol_pct < 0) g_vol_pct = 0;
-    if (g_vol_pct > 100) g_vol_pct = 100;
-    g_vol_show_until_us = vmupro_get_time_us() + 2000000ULL;
-    g_ui_dirty = true;
+    g_vol_pct += delta; if (g_vol_pct < 0) g_vol_pct = 0; if (g_vol_pct > 100) g_vol_pct = 100;
+    g_vol_show_until_us = vmupro_get_time_us() + 2000000ULL; g_ui_dirty = true;
 }
-
 static void toggle_play_pause(void) {
     if (!g_fp && g_cur_path[0]) open_track(g_cur_path);
-    else if (g_playing) {
-        g_paused = !g_paused;
-        if (g_paused) vmupro_audio_clear_ring_buffer();
-        else reset_audio_clock();
-    } else if (g_cur_path[0]) open_track(g_cur_path);
+    else if (g_playing) { g_paused = !g_paused; if (g_paused) vmupro_audio_clear_ring_buffer(); else reset_audio_clock(); }
+    else if (g_cur_path[0]) open_track(g_cur_path);
     g_ui_dirty = true;
 }
 
-static void apply_vol_and_send(int16_t *samples, int count) {
-    if (g_vol_pct < 100) {
-        for (int i = 0; i < count; i++) {
-            samples[i] = (int16_t)(((int32_t)samples[i] * g_vol_pct) / 100);
-        }
+static void output_pcm_chunk(int samples, int ch) {
+    if (ch >= 2) {
+        for (int i = 0; i < samples; i++) g_mono_buf[i] = (int16_t)(((int32_t)g_pcm_frame[ch * i] + (int32_t)g_pcm_frame[ch * i + 1]) >> 1);
+    } else {
+        memcpy(g_mono_buf, g_pcm_frame, (size_t)samples * sizeof(int16_t));
     }
-    vmupro_audio_add_stream_samples(samples, count, VMUPRO_AUDIO_MONO, true);
-    g_samples_fed += (uint32_t)count;
+    int16_t *out_ptr = g_mono_buf; int out_cnt = samples;
+    if (g_sample_hz != OUT_HZ) {
+        uint32_t step = (((uint32_t)g_sample_hz << 12) / (OUT_HZ >> 4));
+        out_cnt = 0; uint32_t limit = (uint32_t)samples << 16;
+        while (g_phase < limit && out_cnt < 4096) {
+            int idx = (int)(g_phase >> 16);
+            int16_t s0 = (idx == 0) ? g_prev_sample : g_mono_buf[idx - 1], s1 = g_mono_buf[idx];
+            g_resamp_buf[out_cnt++] = (int16_t)(s0 + (((int32_t)(s1 - s0) * (int32_t)(g_phase & 0xFFFF)) >> 16));
+            g_phase += step;
+        }
+        g_phase -= limit; g_prev_sample = g_mono_buf[samples - 1]; out_ptr = g_resamp_buf;
+    }
+    if (out_cnt > 0) {
+        if (g_vol_pct < 100) for (int i = 0; i < out_cnt; i++) out_ptr[i] = (int16_t)(((int32_t)out_ptr[i] * g_vol_pct) / 100);
+        vmupro_audio_add_stream_samples(out_ptr, out_cnt, VMUPRO_AUDIO_MONO, true);
+        g_samples_fed += (uint32_t)out_cnt;
+    }
+}
+
+static void handle_track_eof(void) {
+    if (g_loop) {
+        seek_seconds(-999999);
+        return;
+    }
+    if (g_track_cnt > 1 || g_folder_loop) { step_track(1); return; }
+    g_playing = false; g_paused = false; g_ui_dirty = true;
 }
 
 static void pump_audio(void) {
     if (!g_playing || g_paused || !g_fp) return;
-
     uint64_t now = vmupro_get_time_us();
     uint32_t elapsed_ms = (uint32_t)__udivdi3(now - g_audio_clock_start_us, 1000ULL);
     uint32_t max_allowed = (uint32_t)__udivdi3((uint64_t)elapsed_ms * 441ULL, 10ULL) + 5292U;
     if (g_samples_fed >= max_allowed) return;
-
     uint32_t filled = 0, total = 0;
     int pct = vmupro_get_ringbuffer_fill_state(&filled, &total);
-    uint32_t free_samp = (total > filled) ? (total - filled) : 0;
-    if (total > 0 && free_samp < 1600) return;
+    if (total > 0 && (total > filled ? total - filled : 0) < 1600) return;
 
     int frames_sent = 0;
     while (frames_sent < 2 && g_samples_fed < max_allowed) {
-        if (g_in_len - g_in_pos < 2048) {
-            int rem = g_in_len - g_in_pos;
-            if (rem > 0 && g_in_pos > 0) memmove(g_in_buf, g_in_buf + g_in_pos, (size_t)rem);
-            g_in_len = rem; g_in_pos = 0;
-            size_t rd = fread(g_in_buf + g_in_len, 1, (size_t)(IN_BUF_SIZE - g_in_len), g_fp);
-            g_in_len += (int)rd;
-            g_file_pos += (long)rd;
-        }
-        if (g_in_len - g_in_pos <= 0) {
-            if (g_loop) {
-                fseek(g_fp, g_audio_start, SEEK_SET);
-                g_file_pos = g_audio_start; g_in_len = 0; g_in_pos = 0;
-                mp3dec_init(g_dec);
-                reset_audio_clock();
-                continue;
-            } else if (g_track_cnt > 1 || g_folder_loop) {
-                step_track(1);
-                return;
-            } else {
-                g_playing = false; g_paused = false; g_ui_dirty = true;
-                return;
+        if (g_fmt == FMT_MP3) {
+            if (g_in_len - g_in_pos < 2048) {
+                int rem = g_in_len - g_in_pos;
+                if (rem > 0 && g_in_pos > 0) memmove(g_in_buf, g_in_buf + g_in_pos, (size_t)rem);
+                g_in_len = rem; g_in_pos = 0;
+                size_t rd = fread(g_in_buf + g_in_len, 1, (size_t)(IN_BUF_SIZE - g_in_len), g_fp);
+                g_in_len += (int)rd; g_file_pos += (long)rd;
             }
-        }
-
-        mp3dec_frame_info_t info;
-        memset(&info, 0, sizeof(info));
-        int samples = mp3dec_decode_frame(g_dec, g_in_buf + g_in_pos, g_in_len - g_in_pos, g_pcm_frame, &info);
-        if (info.frame_bytes <= 0) { g_in_pos++; continue; }
-        g_in_pos += info.frame_bytes;
-        if (samples <= 0) continue;
-
-        if (info.hz > 0) g_sample_hz = info.hz;
-        if (info.bitrate_kbps > 0) {
-            g_bitrate = info.bitrate_kbps;
-            g_bitrate_sum += (uint64_t)info.bitrate_kbps;
-            g_frame_cnt++;
-        }
-
-        if (info.channels == 2) {
-            for (int i = 0; i < samples; i++)
-                g_mono_buf[i] = (int16_t)(((int32_t)g_pcm_frame[2 * i] + (int32_t)g_pcm_frame[2 * i + 1]) >> 1);
+            if (g_in_len - g_in_pos <= 0) { handle_track_eof(); return; }
+            mp3dec_frame_info_t info; memset(&info, 0, sizeof(info));
+            int samples = mp3dec_decode_frame(g_dec, g_in_buf + g_in_pos, g_in_len - g_in_pos, g_pcm_frame, &info);
+            if (info.frame_bytes <= 0) { g_in_pos++; continue; }
+            g_in_pos += info.frame_bytes;
+            if (samples <= 0) continue;
+            if (info.hz > 0) g_sample_hz = info.hz;
+            if (info.bitrate_kbps > 0) { g_bitrate = info.bitrate_kbps; g_bitrate_sum += (uint64_t)info.bitrate_kbps; g_frame_cnt++; }
+            output_pcm_chunk(samples, info.channels);
         } else {
-            memcpy(g_mono_buf, g_pcm_frame, (size_t)samples * sizeof(int16_t));
-        }
-
-        if (g_sample_hz == OUT_HZ) {
-            apply_vol_and_send(g_mono_buf, samples);
-        } else {
-            uint32_t step = (((uint32_t)g_sample_hz << 12) / (OUT_HZ >> 4));
-            int out_cnt = 0;
-            uint32_t limit = (uint32_t)samples << 16;
-            while (g_phase < limit && out_cnt < 4096) {
-                int idx = (int)(g_phase >> 16);
-                int16_t s0 = (idx == 0) ? g_prev_sample : g_mono_buf[idx - 1];
-                int16_t s1 = g_mono_buf[idx];
-                g_resamp_buf[out_cnt++] = (int16_t)(s0 + (((int32_t)(s1 - s0) * (int32_t)(g_phase & 0xFFFF)) >> 16));
-                g_phase += step;
-            }
-            g_phase -= limit;
-            g_prev_sample = g_mono_buf[samples - 1];
-            if (out_cnt > 0) apply_vol_and_send(g_resamp_buf, out_cnt);
+            int got = 0;
+            if (g_fmt == FMT_FLAC && g_flac) got = (int)drflac_read_pcm_frames_s16(g_flac, PCM_CHUNK, g_pcm_frame);
+            else if (g_fmt == FMT_WAV) got = (int)drwav_read_pcm_frames_s16(&g_wav, PCM_CHUNK, g_pcm_frame);
+#ifdef ENABLE_OGG
+            else if (g_fmt == FMT_OGG && g_ogg) got = stb_vorbis_get_samples_short_interleaved(g_ogg, g_channels, g_pcm_frame, PCM_CHUNK * g_channels);
+#endif
+            if (got <= 0) { handle_track_eof(); return; }
+            g_cur_pcm_frame += (uint64_t)got;
+            output_pcm_chunk(got, g_channels);
         }
         frames_sent++;
         pct = vmupro_get_ringbuffer_fill_state(&filled, &total);
-        free_samp = (total > filled) ? (total - filled) : 0;
-        if (total > 0 && free_samp < 1600) break;
+        if (total > 0 && (total > filled ? total - filled : 0) < 1600) break;
         (void)pct;
     }
 }
@@ -569,116 +597,88 @@ static void render_player(void) {
     if (g_track_cnt > 0 && g_track_idx >= 0) {
         if (g_folder_loop && g_cur_path[0]) {
             int fcnt = 0, fpos = 0;
-            for (int i = 0; i < g_track_cnt; i++) {
-                if (in_same_folder(g_tracks[i], g_cur_path)) { fcnt++; if (i == g_track_idx) fpos = fcnt; }
-            }
+            for (int i = 0; i < g_track_cnt; i++) if (in_same_folder(g_tracks[i], g_cur_path)) { fcnt++; if (i == g_track_idx) fpos = fcnt; }
             vmupro_snprintf(hdr, sizeof(hdr), "Fld %d/%d", fpos > 0 ? fpos : 1, fcnt > 0 ? fcnt : 1);
-        } else {
-            vmupro_snprintf(hdr, sizeof(hdr), "Track %d/%d", g_track_idx + 1, g_track_cnt);
-        }
-    } else if (g_track_cnt > 0) {
-        vmupro_snprintf(hdr, sizeof(hdr), "%d MP3s", g_track_cnt);
-    } else {
-        vmupro_snprintf(hdr, sizeof(hdr), "No index");
-    }
+        } else vmupro_snprintf(hdr, sizeof(hdr), "Track %d/%d", g_track_idx + 1, g_track_cnt);
+    } else if (g_track_cnt > 0) vmupro_snprintf(hdr, sizeof(hdr), "%d Audio", g_track_cnt);
+    else vmupro_snprintf(hdr, sizeof(hdr), "No index");
     vmupro_draw_text(hdr, 8, 6, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
 
     uint64_t now_us = vmupro_get_time_us();
     if (g_vol_show_until_us != 0 && now_us < g_vol_show_until_us) {
         vmupro_snprintf(hdr, sizeof(hdr), "Vol:%d%%", g_vol_pct);
-        int vx = 234 - (int)strlen(hdr) * 7;
-        vmupro_draw_text(hdr, vx, 6, VMUPRO_COLOR_YELLOW, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text(hdr, 234 - (int)strlen(hdr) * 7, 6, VMUPRO_COLOR_YELLOW, VMUPRO_COLOR_BLACK);
     } else {
         get_clock_str(hdr, sizeof(hdr));
-        int cx = 234 - (int)strlen(hdr) * 7;
-        vmupro_draw_text(hdr, cx, 6, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text(hdr, 234 - (int)strlen(hdr) * 7, 6, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
     }
 
     vmupro_draw_fill_rect(6, 26, 234, 72, VMUPRO_COLOR_NAVY);
     draw_box_outline(6, 26, 234, 72, VMUPRO_COLOR_BLUE);
-    char line1[30], line2[30];
-    size_t nlen = strlen(g_cur_name), c1 = nlen > 28 ? 28 : nlen;
+    char line1[30], line2[30]; size_t nlen = strlen(g_cur_name), c1 = nlen > 28 ? 28 : nlen;
     memcpy(line1, g_cur_name, c1); line1[c1] = '\0';
     vmupro_draw_text(line1, 12, 34, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-    if (nlen > 28) {
-        size_t rem = nlen - 28, c2 = rem > 28 ? 28 : rem;
-        memcpy(line2, g_cur_name + 28, c2); line2[c2] = '\0';
-        vmupro_draw_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-    }
+    if (nlen > 28) { size_t c2 = (nlen - 28 > 28) ? 28 : (nlen - 28); memcpy(line2, g_cur_name + 28, c2); line2[c2] = '\0'; vmupro_draw_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY); }
 
     const char *st_str = !g_fp ? "NO TRACK" : (g_paused ? "PAUSED" : (g_playing ? "PLAYING" : "STOPPED"));
     vmupro_color_t st_col = g_playing && !g_paused ? VMUPRO_COLOR_VMUGREEN : (g_paused ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY);
-    uint32_t avg_kbps = (g_frame_cnt > 0) ? (uint32_t)__udivdi3(g_bitrate_sum, g_frame_cnt) : (uint32_t)g_bitrate;
-    if (avg_kbps == 0) avg_kbps = 128;
-    long cur = g_fp ? (g_file_pos - (g_in_len - g_in_pos)) : 0;
-    if (cur < g_audio_start) cur = g_audio_start;
-    long rem_bytes = (g_fp && (long)g_file_size > cur) ? ((long)g_file_size - cur) : 0;
-    uint32_t rem_sec = (uint32_t)(rem_bytes / (long)(avg_kbps * 125U));
+    uint32_t rem_sec = 0; int fill_w = 0;
+    if (g_fp) {
+        if (g_fmt == FMT_MP3) {
+            uint32_t avg = (g_frame_cnt > 0) ? (uint32_t)__udivdi3(g_bitrate_sum, g_frame_cnt) : (uint32_t)g_bitrate;
+            if (avg == 0) avg = 128;
+            long cur = g_file_pos - (g_in_len - g_in_pos); if (cur < g_audio_start) cur = g_audio_start;
+            long rem_b = ((long)g_file_size > cur) ? ((long)g_file_size - cur) : 0;
+            rem_sec = (uint32_t)(rem_b / (long)(avg * 125U));
+            uint32_t span = (uint32_t)(g_file_size - (size_t)g_audio_start), pos = (uint32_t)(cur - g_audio_start);
+            fill_w = (span > 0) ? (int)(pos / (span / 218U + 1U)) : 0;
+        } else if (g_total_pcm_frames > 0 && g_sample_hz > 0) {
+            uint64_t rem_f = (g_total_pcm_frames > g_cur_pcm_frame) ? (g_total_pcm_frames - g_cur_pcm_frame) : 0;
+            rem_sec = (uint32_t)__udivdi3(rem_f, (uint64_t)g_sample_hz);
+            fill_w = (int)__udivdi3(g_cur_pcm_frame * 218ULL, g_total_pcm_frames);
+        }
+    }
     char info_str[40];
     vmupro_snprintf(info_str, sizeof(info_str), "%s -%02u:%02u", st_str, (unsigned)(rem_sec / 60U), (unsigned)(rem_sec % 60U));
     vmupro_draw_text(info_str, 10, 84, st_col, VMUPRO_COLOR_BLACK);
     if (g_fp) {
-        vmupro_snprintf(info_str, sizeof(info_str), "%dHz %dkbps", g_sample_hz, g_bitrate);
-        vmupro_draw_text(info_str, 126, 84, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+        const char *fn = (g_fmt == FMT_FLAC) ? "FLAC" : (g_fmt == FMT_WAV) ? "WAV" : (g_fmt == FMT_OGG) ? "OGG" : "MP3";
+        vmupro_snprintf(info_str, sizeof(info_str), "%dHz %s", g_sample_hz, fn);
+        vmupro_draw_text(info_str, 134, 84, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
     }
 
     draw_box_outline(10, 104, 230, 114, VMUPRO_COLOR_GREY);
-    if (g_fp && g_file_size > (size_t)g_audio_start) {
-        uint32_t span = (uint32_t)(g_file_size - (size_t)g_audio_start);
-        uint32_t pos = (uint32_t)(cur - g_audio_start);
-        int fill_w = (span > 0) ? (int)(pos / (span / 218U + 1U)) : 0;
-        if (fill_w > 218) fill_w = 218;
-        if (fill_w > 0) vmupro_draw_fill_rect(11, 105, 11 + fill_w, 113, VMUPRO_COLOR_VMUGREEN);
-    }
+    if (fill_w > 218) fill_w = 218;
+    if (fill_w > 0) vmupro_draw_fill_rect(11, 105, 11 + fill_w, 113, VMUPRO_COLOR_VMUGREEN);
 
     const char *p0[8] = { "<<10s", (g_playing && !g_paused) ? "Pause" : "Play", "10s>>", "Sub >", "|<Prv", "", "Nxt>|", "Exit" };
     const char *p1[8] = { "Vol-", "Vol+", "Loop", "<Main", "Shuf", "", "Foldr", "Exit" };
     for (int i = 0; i < 8; i++) {
-        int col = i % 4, row = i / 4;
-        int x1 = 6 + col * 58, y1 = 128 + row * 40, x2 = x1 + 54, y2 = y1 + 34;
+        int col = i % 4, row = i / 4, x1 = 6 + col * 58, y1 = 128 + row * 40, x2 = x1 + 54, y2 = y1 + 34;
         const char *lbl = (g_page == 0) ? p0[i] : p1[i];
         if (!lbl[0]) continue;
-
         bool sel = (i == g_sel);
         vmupro_color_t bg = VMUPRO_COLOR_NAVY, fg = VMUPRO_COLOR_WHITE;
-        if (g_page == 1 && i == P1_LOOP) {
-            bg = g_loop ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE;
-            if (g_loop) fg = VMUPRO_COLOR_BLACK;
-        } else if (g_page == 1 && i == P1_SHUFFLE) {
-            bg = g_shuffle ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE;
-            if (g_shuffle) fg = VMUPRO_COLOR_BLACK;
-        } else if (g_page == 1 && i == P1_FOLDER) {
-            bg = g_folder_loop ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE;
-            if (g_folder_loop) fg = VMUPRO_COLOR_BLACK;
-        } else if (sel) {
-            bg = VMUPRO_COLOR_BLUE;
-        }
-        vmupro_color_t br = sel ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY;
+        if (g_page == 1 && i == P1_LOOP) { bg = g_loop ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_loop) fg = VMUPRO_COLOR_BLACK; }
+        else if (g_page == 1 && i == P1_SHUFFLE) { bg = g_shuffle ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_shuffle) fg = VMUPRO_COLOR_BLACK; }
+        else if (g_page == 1 && i == P1_FOLDER) { bg = g_folder_loop ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_folder_loop) fg = VMUPRO_COLOR_BLACK; }
+        else if (sel) bg = VMUPRO_COLOR_BLUE;
         vmupro_draw_fill_rect(x1, y1, x2, y2, bg);
-        draw_box_outline(x1, y1, x2, y2, br);
+        draw_box_outline(x1, y1, x2, y2, sel ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY);
         int lx = x1 + (54 - (int)strlen(lbl) * 7) / 2;
-        if (lx < x1 + 2) lx = x1 + 2;
-        vmupro_draw_text(lbl, lx, y1 + 11, fg, bg);
+        vmupro_draw_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg, bg);
     }
 
     vmupro_draw_text("A:OK B:Files Mode+B:Play", 10, 220, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
     vmupro_push_double_buffer_frame();
-    g_ui_dirty = false;
-    g_last_ui_us = now_us;
+    g_ui_dirty = false; g_last_ui_us = now_us;
 }
 
 static void move_sel(int dcol, int drow) {
     int col = g_sel % 4, row = g_sel / 4;
-    if (dcol != 0) {
-        col = (col + dcol + 4) % 4;
-        if (row == 1 && col == 1) col = (col + dcol + 4) % 4;
-    }
-    if (drow != 0) {
-        row = (row + 1) % 2;
-        if (row == 1 && col == 1) col = 0;
-    }
-    g_sel = row * 4 + col;
-    g_ui_dirty = true;
+    if (dcol != 0) { col = (col + dcol + 4) % 4; if (row == 1 && col == 1) col = (col + dcol + 4) % 4; }
+    if (drow != 0) { row = (row + 1) % 2; if (row == 1 && col == 1) col = 0; }
+    g_sel = row * 4 + col; g_ui_dirty = true;
 }
 
 static void activate_selection(void) {
@@ -693,11 +693,11 @@ static void activate_selection(void) {
     } else {
         if (g_sel == P1_VOLDN) { change_volume(-10); return; }
         else if (g_sel == P1_VOLUP) { change_volume(10); return; }
-        else if (g_sel == P1_LOOP) { g_loop = !g_loop; }
+        else if (g_sel == P1_LOOP) g_loop = !g_loop;
         else if (g_sel == P1_MAIN) { g_page = 0; g_sel = P0_SUB; }
         else if (g_sel == P1_SHUFFLE) { g_shuffle = !g_shuffle; reset_shuffle_bag(); }
         else if (g_sel == P1_FOLDER) { g_folder_loop = !g_folder_loop; reset_shuffle_bag(); }
-        else if (g_sel == P1_EXIT) { g_running = false; }
+        else if (g_sel == P1_EXIT) g_running = false;
     }
     g_ui_dirty = true;
 }
@@ -705,8 +705,8 @@ static void activate_selection(void) {
 void app_main(void) {
     g_dec = (mp3dec_t *)malloc(sizeof(mp3dec_t));
     g_in_buf = (uint8_t *)malloc(IN_BUF_SIZE);
-    g_pcm_frame = (int16_t *)malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t));
-    g_mono_buf = (int16_t *)malloc(1152 * sizeof(int16_t));
+    g_pcm_frame = (int16_t *)malloc(4096 * sizeof(int16_t));
+    g_mono_buf = (int16_t *)malloc(2048 * sizeof(int16_t));
     g_resamp_buf = (int16_t *)malloc(4096 * sizeof(int16_t));
     g_tracks = (char (*)[PATH_MAX_LEN])malloc((size_t)MAX_TRACKS * PATH_MAX_LEN);
     if (!g_dec || !g_in_buf || !g_pcm_frame || !g_mono_buf || !g_resamp_buf || !g_tracks) return;
@@ -717,50 +717,31 @@ void app_main(void) {
     vmupro_start_double_buffer_renderer();
 
     char initial_pick[PATH_MAX_LEN];
-    if (browse_for_mp3(initial_pick)) open_track(initial_pick);
+    if (browse_for_audio(initial_pick)) open_track(initial_pick);
 
     while (g_running) {
         vmupro_btn_read();
-
         if (vmupro_btn_pressed(Btn_Power)) {
             toggle_sleep();
         } else {
             bool mode_held = vmupro_btn_held(Btn_Mode);
-
             if (vmupro_btn_pressed(Btn_Mode)) {
                 uint64_t now = vmupro_get_time_us();
                 if (g_last_mode_us != 0 && ((now - g_last_mode_us) >> 10) <= 600 && !g_mode_combo_used) {
-                    g_last_mode_us = 0;
-                    step_track(1);
-                } else {
-                    g_last_mode_us = now;
-                    g_mode_combo_used = false;
-                }
+                    g_last_mode_us = 0; step_track(1);
+                } else { g_last_mode_us = now; g_mode_combo_used = false; }
             }
-
             if (mode_held) {
-                if (vmupro_btn_pressed(DPad_Up)) {
-                    change_volume(10);
-                    g_mode_combo_used = true; g_last_mode_us = 0;
-                }
-                if (vmupro_btn_pressed(DPad_Down)) {
-                    change_volume(-10);
-                    g_mode_combo_used = true; g_last_mode_us = 0;
-                }
-                if (vmupro_btn_pressed(Btn_B)) {
-                    toggle_play_pause();
-                    g_mode_combo_used = true; g_last_mode_us = 0;
-                }
+                if (vmupro_btn_pressed(DPad_Up))   { change_volume(10); g_mode_combo_used = true; g_last_mode_us = 0; }
+                if (vmupro_btn_pressed(DPad_Down)) { change_volume(-10); g_mode_combo_used = true; g_last_mode_us = 0; }
+                if (vmupro_btn_pressed(Btn_B))     { toggle_play_pause(); g_mode_combo_used = true; g_last_mode_us = 0; }
             } else if (!g_sleeping) {
                 if (vmupro_btn_pressed(DPad_Left))  move_sel(-1, 0);
                 if (vmupro_btn_pressed(DPad_Right)) move_sel(1, 0);
                 if (vmupro_btn_pressed(DPad_Up))    move_sel(0, -1);
                 if (vmupro_btn_pressed(DPad_Down))  move_sel(0, 1);
                 if (vmupro_btn_pressed(Btn_A))      activate_selection();
-                if (vmupro_btn_pressed(Btn_B)) {
-                    char pk[PATH_MAX_LEN];
-                    if (browse_for_mp3(pk)) open_track(pk);
-                }
+                if (vmupro_btn_pressed(Btn_B)) { char pk[PATH_MAX_LEN]; if (browse_for_audio(pk)) open_track(pk); }
             }
         }
 
@@ -769,18 +750,13 @@ void app_main(void) {
         if (g_sleeping) {
             uint64_t now = vmupro_get_time_us();
             if (((now - g_last_sleep_chk_us) >> 10) >= 250) {
-                if (vmupro_get_global_brightness() != 0) {
-                    vmupro_set_global_brightness(0);
-                }
+                if (vmupro_get_global_brightness() != 0) vmupro_set_global_brightness(0);
                 g_last_sleep_chk_us = now;
             }
         } else {
             uint64_t now = vmupro_get_time_us();
-            if (g_ui_dirty || ((now - g_last_ui_us) >> 10) >= 83) {
-                render_player();
-            }
+            if (g_ui_dirty || ((now - g_last_ui_us) >> 10) >= 83) render_player();
         }
-
         vmupro_sleep_ms(8);
     }
 
@@ -788,8 +764,6 @@ void app_main(void) {
     if (g_sleeping) vmupro_set_global_brightness(g_saved_bright);
     vmupro_stop_double_buffer_renderer();
     vmupro_audio_exit_listen_mode();
-
-    free(g_dec); free(g_in_buf); free(g_pcm_frame);
-    free(g_mono_buf); free(g_resamp_buf); free(g_tracks);
+    free(g_dec); free(g_in_buf); free(g_pcm_frame); free(g_mono_buf); free(g_resamp_buf); free(g_tracks);
 }
 /* END OF MAIN.C */
