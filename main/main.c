@@ -9,6 +9,24 @@
 #include <netinet/in.h>
 
 /* --- Local helpers for symbols not exported by VMUPro OS --- */
+typedef union { uint64_t u; int64_t s; struct { uint32_t lo; uint32_t hi; }; } u64_parts_t;
+
+uint64_t __lshrdi3(uint64_t a, int b) {
+    if (b <= 0) return a;
+    if (b >= 64) return 0;
+    u64_parts_t in = { .u = a }, out;
+    if (b >= 32) { out.lo = in.hi >> (b - 32); out.hi = 0; }
+    else { out.lo = (in.lo >> b) | (in.hi << (32 - b)); out.hi = in.hi >> b; }
+    return out.u;
+}
+int64_t __ashrdi3(int64_t a, int b) {
+    if (b <= 0) return a;
+    if (b >= 64) return (a < 0) ? -1LL : 0LL;
+    u64_parts_t in = { .s = a }, out;
+    if (b >= 32) { out.lo = (uint32_t)((int32_t)in.hi >> (b - 32)); out.hi = (a < 0) ? 0xFFFFFFFFU : 0U; }
+    else { out.lo = (in.lo >> b) | (in.hi << (32 - b)); out.hi = (uint32_t)((int32_t)in.hi >> b); }
+    return out.s;
+}
 uint64_t __udivdi3(uint64_t n, uint64_t d) {
     if (d == 0) return 0;
     uint64_t q = 0, r = 0;
@@ -98,14 +116,11 @@ void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, co
 #define DR_FLAC_IMPLEMENTATION
 #include "dr_flac.h"
 
-#define DR_WAV_NO_STDIO
-#define DR_WAV_NO_WCHAR
-#define DR_WAV_IMPLEMENTATION
-#include "dr_wav.h"
-
 #ifdef ENABLE_OGG
 #define STB_VORBIS_NO_PUSHDATA_API
+#define get_bits vorb_get_bits
 #include "stb_vorbis.c"
+#undef get_bits
 #endif
 
 #include "vmupro_sdk.h"
@@ -130,7 +145,6 @@ enum {
 
 static mp3dec_t *g_dec = NULL;
 static drflac *g_flac = NULL;
-static drwav g_wav;
 #ifdef ENABLE_OGG
 static stb_vorbis *g_ogg = NULL;
 #endif
@@ -142,7 +156,9 @@ static int g_hist[HIST_MAX];
 static int g_hist_len = 0, g_track_cnt = 0, g_track_idx = -1;
 
 static FILE *g_fp = NULL;
-static int g_fmt = FMT_NONE, g_channels = 2;
+static int g_fmt = FMT_NONE, g_channels = 2, g_wav_bits = 16;
+static long g_wav_data_off = 0;
+static uint32_t g_wav_data_sz = 0;
 static char g_cur_path[PATH_MAX_LEN] = "", g_cur_name[128] = "No track loaded";
 static size_t g_file_size = 0;
 static long g_audio_start = 0, g_file_pos = 0;
@@ -161,6 +177,9 @@ static uint64_t g_last_ui_us = 0, g_last_mode_us = 0, g_audio_clock_start_us = 0
 static bool g_has_net_clock = false;
 static int32_t g_net_day_sec = 0;
 static uint64_t g_net_sync_us = 0;
+
+static uint16_t rd_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t rd_le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 
 static int my_strcasecmp(const char *a, const char *b) {
     while (*a && *b) {
@@ -250,15 +269,63 @@ static drflac_bool32 flac_tell_cb(void *u, drflac_int64 *pCur) {
     *pCur = (drflac_int64)pos;
     return DRFLAC_TRUE;
 }
-static drwav_bool32 wav_seek_cb(void *u, int off, drwav_seek_origin org) {
-    int w = (org == DRWAV_SEEK_SET) ? SEEK_SET : ((org == DRWAV_SEEK_CUR) ? SEEK_CUR : SEEK_END);
-    return (fseek((FILE *)u, off, w) == 0) ? DRWAV_TRUE : DRWAV_FALSE;
+
+/* Pure-integer WAV parser (8/16/24/32-bit PCM, zero double math) */
+static bool wav_open(FILE *fp) {
+    uint8_t hdr[16];
+    fseek(fp, 0, SEEK_SET);
+    if (fread(hdr, 1, 12, fp) != 12) return false;
+    if (memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) return false;
+    bool got_fmt = false, got_data = false;
+    g_wav_bits = 16; g_channels = 2; g_sample_hz = 44100;
+    while (fread(hdr, 1, 8, fp) == 8) {
+        uint32_t csz = rd_le32(hdr + 4);
+        if (memcmp(hdr, "fmt ", 4) == 0 && csz >= 16) {
+            uint8_t fb[16];
+            if (fread(fb, 1, 16, fp) != 16) return false;
+            if (rd_le16(fb) != 1) return false; /* PCM only */
+            g_channels = (int)rd_le16(fb + 2);
+            g_sample_hz = (int)rd_le32(fb + 4);
+            g_wav_bits = (int)rd_le16(fb + 14);
+            if (csz > 16) fseek(fp, (long)(csz - 16), SEEK_CUR);
+            got_fmt = true;
+        } else if (memcmp(hdr, "data", 4) == 0) {
+            g_wav_data_off = ftell(fp);
+            g_wav_data_sz = csz;
+            got_data = true;
+            break;
+        } else {
+            fseek(fp, (long)(csz + (csz & 1U)), SEEK_CUR);
+        }
+    }
+    if (!got_fmt || !got_data || g_channels <= 0 || g_channels > 2 ||
+        (g_wav_bits != 8 && g_wav_bits != 16 && g_wav_bits != 24 && g_wav_bits != 32)) return false;
+    uint32_t frame_bytes = (uint32_t)g_channels * (uint32_t)(g_wav_bits / 8);
+    g_total_pcm_frames = (frame_bytes > 0) ? (uint64_t)(g_wav_data_sz / frame_bytes) : 0;
+    g_cur_pcm_frame = 0;
+    return true;
 }
-static drwav_bool32 wav_tell_cb(void *u, drwav_int64 *pCur) {
-    long pos = ftell((FILE *)u);
-    if (pos < 0) return DRWAV_FALSE;
-    *pCur = (drwav_int64)pos;
-    return DRWAV_TRUE;
+static int wav_read_s16(int want_frames) {
+    if (g_cur_pcm_frame >= g_total_pcm_frames) return 0;
+    uint64_t rem_f = g_total_pcm_frames - g_cur_pcm_frame;
+    if ((uint64_t)want_frames > rem_f) want_frames = (int)rem_f;
+    int bps = g_wav_bits / 8, fbytes = g_channels * bps;
+    int max_f = IN_BUF_SIZE / fbytes;
+    if (want_frames > max_f) want_frames = max_f;
+    size_t got_b = fread(g_in_buf, 1, (size_t)(want_frames * fbytes), g_fp);
+    int frames = (int)(got_b / (size_t)fbytes);
+    int total_samp = frames * g_channels;
+    const uint8_t *p = g_in_buf;
+    if (g_wav_bits == 16) {
+        for (int i = 0; i < total_samp; i++, p += 2) g_pcm_frame[i] = (int16_t)rd_le16(p);
+    } else if (g_wav_bits == 8) {
+        for (int i = 0; i < total_samp; i++, p += 1) g_pcm_frame[i] = (int16_t)(((int)p[0] - 128) << 8);
+    } else if (g_wav_bits == 24) {
+        for (int i = 0; i < total_samp; i++, p += 3) g_pcm_frame[i] = (int16_t)(((int)(int8_t)p[2] << 8) | p[1]);
+    } else {
+        for (int i = 0; i < total_samp; i++, p += 4) g_pcm_frame[i] = (int16_t)(((int)(int8_t)p[3] << 8) | p[2]);
+    }
+    return frames;
 }
 
 static void sync_net_clock_once(void) {
@@ -351,7 +418,6 @@ static void sync_track_idx(const char *path) {
 
 static void close_track(void) {
     if (g_flac) { drflac_close(g_flac); g_flac = NULL; }
-    if (g_fmt == FMT_WAV) drwav_uninit(&g_wav);
 #ifdef ENABLE_OGG
     if (g_ogg) { stb_vorbis_close(g_ogg); g_ogg = NULL; }
 #endif
@@ -392,9 +458,7 @@ static bool open_track(const char *path) {
         g_sample_hz = (int)g_flac->sampleRate; g_channels = (int)g_flac->channels;
         g_total_pcm_frames = g_flac->totalPCMFrameCount; g_cur_pcm_frame = 0;
     } else if (fmt == FMT_WAV) {
-        if (!drwav_init(&g_wav, io_read_cb, wav_seek_cb, wav_tell_cb, g_fp, NULL)) { close_track(); return false; }
-        g_sample_hz = (int)g_wav.sampleRate; g_channels = (int)g_wav.channels;
-        g_total_pcm_frames = g_wav.totalPCMFrameCount; g_cur_pcm_frame = 0;
+        if (!wav_open(g_fp)) { close_track(); return false; }
     }
 #ifdef ENABLE_OGG
     else if (fmt == FMT_OGG) {
@@ -474,7 +538,10 @@ static void seek_seconds(int delta_sec) {
         if (tgt < 0) tgt = 0;
         if (g_total_pcm_frames > 0 && (uint64_t)tgt >= g_total_pcm_frames) tgt = (int64_t)g_total_pcm_frames - 1;
         if (g_fmt == FMT_FLAC && g_flac) drflac_seek_to_pcm_frame(g_flac, (drflac_uint64)tgt);
-        else if (g_fmt == FMT_WAV) drwav_seek_to_pcm_frame(&g_wav, (drwav_uint64)tgt);
+        else if (g_fmt == FMT_WAV) {
+            long fbytes = (long)g_channels * (long)(g_wav_bits / 8);
+            fseek(g_fp, g_wav_data_off + (long)tgt * fbytes, SEEK_SET);
+        }
 #ifdef ENABLE_OGG
         else if (g_fmt == FMT_OGG && g_ogg) stb_vorbis_seek(g_ogg, (unsigned int)tgt);
 #endif
@@ -588,7 +655,7 @@ static void pump_audio(void) {
         } else {
             int got = 0;
             if (g_fmt == FMT_FLAC && g_flac) got = (int)drflac_read_pcm_frames_s16(g_flac, PCM_CHUNK, g_pcm_frame);
-            else if (g_fmt == FMT_WAV) got = (int)drwav_read_pcm_frames_s16(&g_wav, PCM_CHUNK, g_pcm_frame);
+            else if (g_fmt == FMT_WAV) got = wav_read_s16(PCM_CHUNK);
 #ifdef ENABLE_OGG
             else if (g_fmt == FMT_OGG && g_ogg) got = stb_vorbis_get_samples_short_interleaved(g_ogg, g_channels, g_pcm_frame, PCM_CHUNK * g_channels);
 #endif
