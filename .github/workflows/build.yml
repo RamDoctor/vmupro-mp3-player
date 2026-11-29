@@ -24,50 +24,42 @@ jobs:
           curl -fsSL --create-dirs https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h -o main/minimp3.h
           sed -i 's/mp3dec_scratch_t scratch;/static mp3dec_scratch_t scratch;/g' main/minimp3.h
 
-      - name: Convert icon.png to 76x76 icon.bmp (if present)
+      - name: Convert icon.png to 76x76 icon.bmp
         shell: bash
         run: |
           python3 -m venv /tmp/iconv
           /tmp/iconv/bin/pip install -q pillow
           /tmp/iconv/bin/python - << 'PYEOF'
-          import os
+          import os, glob
           from PIL import Image
-          for p in ("icon.png", "icon.PNG", "assets/icon.png"):
-              if os.path.exists(p):
-                  im = Image.open(p).convert("RGBA")
-                  im.thumbnail((76, 76), Image.Resampling.LANCZOS)
-                  cv = Image.new("RGBA", (76, 76), (0, 0, 0, 255))
-                  cv.alpha_composite(im, ((76 - im.width) // 2, (76 - im.height) // 2))
-                  cv.convert("RGB").save("icon.bmp", format="BMP")
-                  print(f"Converted {p} -> icon.bmp")
-                  break
+          cands = ["icon.png", "icon.PNG", "assets/icon.png", "assets/icon.PNG"]
+          cands += sorted(p for p in glob.glob("*.png") + glob.glob("*.PNG"))
+          src = next((p for p in cands if os.path.exists(p)), None)
+          if src:
+              im = Image.open(src).convert("RGBA")
+              im.thumbnail((76, 76), Image.Resampling.LANCZOS)
+              cv = Image.new("RGBA", (76, 76), (0, 0, 0, 255))
+              cv.alpha_composite(im, ((76 - im.width) // 2, (76 - im.height) // 2))
+              cv.convert("RGB").save("icon.bmp", format="BMP")
+              print(f"Converted {src} -> 76x76 icon.bmp")
+          else:
+              print("No PNG icon found, keeping existing icon.bmp")
           PYEOF
 
-      - name: Build MP3Player and NoRTC fallback
+      - name: Build MP3Player.vmupack
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
           mkdir -p out
           chmod +x pack.sh
-
-          # 1. Main build (with offline clock_gettime)
           rm -f sdkconfig
           idf.py set-target esp32s3
           idf.py build
           ./pack.sh
           cp mp3_player.vmupack out/MP3Player.vmupack
 
-          # 2. Fallback build (no clock_gettime)
-          rm -rf build sdkconfig mp3_player.vmupack
-          sed -i 's/-DNDEBUG/-DNDEBUG -DNO_CLOCK_GETTIME/' main/CMakeLists.txt
-          sed -i 's/"MP3 Player"/"MP3 Player Safe"/' metadata.json
-          idf.py set-target esp32s3
-          idf.py build
-          ./pack.sh
-          cp mp3_player.vmupack out/MP3Player_NoRTC.vmupack
-
-      - name: Upload MP3Player .vmupack files
+      - name: Upload MP3Player .vmupack
         uses: actions/upload-artifact@v4
         with:
           name: mp3-player-vmupack
-          path: "out/*.vmupack"
+          path: "out/MP3Player.vmupack"
