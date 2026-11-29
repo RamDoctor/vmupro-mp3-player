@@ -4,9 +4,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <unistd.h>
-#ifndef NO_CLOCK_GETTIME
-#include <time.h>
-#endif
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
@@ -55,6 +52,7 @@ void *memmove(void *dst, const void *src, size_t n) {
 #define INDEX_DIR "/sdcard/apps/WiFi Transfer"
 #define MAX_TRACKS 300
 #define PATH_MAX_LEN 200
+#define HIST_MAX 32
 #define IN_BUF_SIZE 16384
 #define OUT_HZ 44100
 #define TZ_OFFSET_HOURS -5
@@ -72,6 +70,9 @@ static int16_t *g_pcm_frame = NULL;
 static int16_t *g_mono_buf = NULL;
 static int16_t *g_resamp_buf = NULL;
 static char (*g_tracks)[PATH_MAX_LEN] = NULL;
+static uint8_t g_shuf_played[MAX_TRACKS];
+static int g_hist[HIST_MAX];
+static int g_hist_len = 0;
 static int g_track_cnt = 0, g_track_idx = -1;
 
 static FILE *g_fp = NULL;
@@ -169,12 +170,12 @@ static void reset_audio_clock(void) {
     g_audio_clock_start_us = vmupro_get_time_us();
     g_samples_fed = 0;
 }
+static void reset_shuffle_bag(void) {
+    memset(g_shuf_played, 0, sizeof(g_shuf_played));
+    if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
+}
 
 static void sync_net_clock_once(void) {
-#ifndef NO_CLOCK_GETTIME
-    struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec >= 1700000000L) return;
-#endif
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) return;
     struct timeval tv = { .tv_sec = 0, .tv_usec = 400000 };
@@ -204,19 +205,9 @@ static void sync_net_clock_once(void) {
 }
 
 static void get_clock_str(char *out, size_t max_len) {
-    int32_t sec = -1;
-#ifndef NO_CLOCK_GETTIME
-    struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec >= 1700000000L) {
-        uint32_t sec32 = (uint32_t)ts.tv_sec;
-        sec = (int32_t)(sec32 % 86400U) + (TZ_OFFSET_HOURS * 3600);
-    }
-#endif
-    if (sec < 0 && g_has_net_clock) {
-        uint32_t ms = (uint32_t)((vmupro_get_time_us() - g_net_sync_us) >> 10);
-        sec = g_net_day_sec + (int32_t)(ms / 977U) + (TZ_OFFSET_HOURS * 3600);
-    }
-    if (sec < 0 && !g_has_net_clock) { vmupro_snprintf(out, max_len, "--:--"); return; }
+    if (!g_has_net_clock) { vmupro_snprintf(out, max_len, "--:--"); return; }
+    uint32_t ms = (uint32_t)((vmupro_get_time_us() - g_net_sync_us) >> 10);
+    int32_t sec = g_net_day_sec + (int32_t)(ms / 977U) + (TZ_OFFSET_HOURS * 3600);
     while (sec < 0) sec += 86400;
     while (sec >= 86400) sec -= 86400;
     int hh24 = (int)(sec / 3600), mm = (int)((sec % 3600) / 60), hh12 = hh24 % 12;
@@ -270,6 +261,7 @@ static void load_playlist_from_index(void) {
     }
     if (g_track_cnt == 0) parse_index_file("/sdcard/wifi_files.txt");
     if (g_track_cnt == 0) parse_index_file("/sdcard/mp3/playlist.txt");
+    reset_shuffle_bag();
 }
 
 static void sync_track_idx(const char *path) {
@@ -277,7 +269,11 @@ static void sync_track_idx(const char *path) {
     normalize_path(path, norm, sizeof(norm));
     g_track_idx = -1;
     for (int i = 0; i < g_track_cnt; i++) {
-        if (my_strcasecmp(g_tracks[i], norm) == 0) { g_track_idx = i; return; }
+        if (my_strcasecmp(g_tracks[i], norm) == 0) {
+            g_track_idx = i;
+            g_shuf_played[i] = 1;
+            return;
+        }
     }
 }
 
@@ -326,27 +322,62 @@ static bool open_track(const char *path) {
     return true;
 }
 
+static void push_history(int idx) {
+    if (idx < 0) return;
+    if (g_hist_len > 0 && g_hist[g_hist_len - 1] == idx) return;
+    if (g_hist_len >= HIST_MAX) {
+        for (int i = 1; i < HIST_MAX; i++) g_hist[i - 1] = g_hist[i];
+        g_hist_len = HIST_MAX - 1;
+    }
+    g_hist[g_hist_len++] = idx;
+}
+
 static void step_track(int dir) {
     if (g_track_cnt <= 0) load_playlist_from_index();
     if (g_track_cnt <= 0) {
         if (g_cur_path[0]) open_track(g_cur_path);
         return;
     }
+
     if (g_shuffle) {
-        int elig[MAX_TRACKS], ecnt = 0;
+        if (dir < 0 && g_hist_len > 0) {
+            int prev_idx = g_hist[--g_hist_len];
+            if (prev_idx >= 0 && prev_idx < g_track_cnt &&
+                (!g_folder_loop || !g_cur_path[0] || in_same_folder(g_tracks[prev_idx], g_cur_path))) {
+                if (open_track(g_tracks[prev_idx])) return;
+            }
+        }
+        int elig[MAX_TRACKS], ecnt = 0, total_elig = 0;
         for (int i = 0; i < g_track_cnt; i++) {
             if (g_folder_loop && g_cur_path[0] && !in_same_folder(g_tracks[i], g_cur_path)) continue;
-            elig[ecnt++] = i;
+            total_elig++;
+            if (!g_shuf_played[i] && i != g_track_idx) elig[ecnt++] = i;
+        }
+        if (ecnt == 0 && total_elig > 0) {
+            /* All tracks played once -> refill shuffle bag, keeping current track excluded */
+            for (int i = 0; i < g_track_cnt; i++) {
+                if (!g_folder_loop || !g_cur_path[0] || in_same_folder(g_tracks[i], g_cur_path)) {
+                    g_shuf_played[i] = 0;
+                }
+            }
+            if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
+            for (int i = 0; i < g_track_cnt; i++) {
+                if (g_folder_loop && g_cur_path[0] && !in_same_folder(g_tracks[i], g_cur_path)) continue;
+                if (!g_shuf_played[i]) elig[ecnt++] = i;
+            }
         }
         if (ecnt > 0) {
-            int start_pick = (int)(next_rand() % (uint32_t)ecnt);
-            if (ecnt > 1 && elig[start_pick] == g_track_idx) start_pick = (start_pick + 1) % ecnt;
-            for (int t = 0; t < ecnt; t++) {
-                int idx = elig[(start_pick + t) % ecnt];
+            push_history(g_track_idx);
+            while (ecnt > 0) {
+                int r = (int)(next_rand() % (uint32_t)ecnt);
+                int idx = elig[r];
+                g_shuf_played[idx] = 1;
                 if (open_track(g_tracks[idx])) return;
+                elig[r] = elig[--ecnt];
             }
         }
     }
+
     int start = (g_track_idx >= 0) ? g_track_idx : 0;
     for (int tries = 0; tries < g_track_cnt; tries++) {
         int next = (start + dir * (tries + 1)) % g_track_cnt;
@@ -544,7 +575,6 @@ static void render_player(void) {
     }
     vmupro_draw_text(hdr, 8, 6, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
 
-    /* Top-right: show Volume temporarily for 2s when changing, otherwise 12-hour clock */
     uint64_t now_us = vmupro_get_time_us();
     if (g_vol_show_until_us != 0 && now_us < g_vol_show_until_us) {
         vmupro_snprintf(hdr, sizeof(hdr), "Vol:%d%%", g_vol_pct);
@@ -657,8 +687,8 @@ static void activate_selection(void) {
         else if (g_sel == P1_VOLUP) { change_volume(10); return; }
         else if (g_sel == P1_LOOP) { g_loop = !g_loop; }
         else if (g_sel == P1_MAIN) { g_page = 0; g_sel = P0_SUB; }
-        else if (g_sel == P1_SHUFFLE) { g_shuffle = !g_shuffle; }
-        else if (g_sel == P1_FOLDER) { g_folder_loop = !g_folder_loop; }
+        else if (g_sel == P1_SHUFFLE) { g_shuffle = !g_shuffle; reset_shuffle_bag(); }
+        else if (g_sel == P1_FOLDER) { g_folder_loop = !g_folder_loop; reset_shuffle_bag(); }
         else if (g_sel == P1_EXIT) { g_running = false; }
     }
     g_ui_dirty = true;
