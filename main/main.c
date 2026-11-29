@@ -91,6 +91,7 @@ static uint64_t g_bitrate_sum = 0;
 static uint32_t g_frame_cnt = 0, g_samples_fed = 0, g_phase = 0, g_rng = 0x12345678U;
 static int16_t g_prev_sample = 0;
 static uint64_t g_last_ui_us = 0, g_last_mode_us = 0, g_audio_clock_start_us = 0, g_vol_show_until_us = 0;
+static uint64_t g_last_sleep_chk_us = 0;
 
 static bool g_has_net_clock = false;
 static int32_t g_net_day_sec = 0;
@@ -354,7 +355,6 @@ static void step_track(int dir) {
             if (!g_shuf_played[i] && i != g_track_idx) elig[ecnt++] = i;
         }
         if (ecnt == 0 && total_elig > 0) {
-            /* All tracks played once -> refill shuffle bag, keeping current track excluded */
             for (int i = 0; i < g_track_cnt; i++) {
                 if (!g_folder_loop || !g_cur_path[0] || in_same_folder(g_tracks[i], g_cur_path)) {
                     g_shuf_played[i] = 0;
@@ -425,13 +425,21 @@ static bool browse_for_mp3(char *out_path) {
     return (out_path[0] != '\0');
 }
 
+static void clear_both_buffers_black(void) {
+    vmupro_display_clear(VMUPRO_COLOR_BLACK);
+    vmupro_push_double_buffer_frame();
+    vmupro_sleep_ms(20);
+    vmupro_display_clear(VMUPRO_COLOR_BLACK);
+    vmupro_push_double_buffer_frame();
+}
+
 static void toggle_sleep(void) {
     if (!g_sleeping) {
         uint8_t cur_b = vmupro_get_global_brightness();
         g_saved_bright = (cur_b > 0) ? cur_b : 80;
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        vmupro_push_double_buffer_frame();
+        clear_both_buffers_black();
         vmupro_set_global_brightness(0);
+        g_last_sleep_chk_us = vmupro_get_time_us();
         g_sleeping = true;
     } else {
         vmupro_set_global_brightness(g_saved_bright);
@@ -758,7 +766,15 @@ void app_main(void) {
 
         pump_audio();
 
-        if (!g_sleeping) {
+        if (g_sleeping) {
+            uint64_t now = vmupro_get_time_us();
+            if (((now - g_last_sleep_chk_us) >> 10) >= 250) {
+                if (vmupro_get_global_brightness() != 0) {
+                    vmupro_set_global_brightness(0);
+                }
+                g_last_sleep_chk_us = now;
+            }
+        } else {
             uint64_t now = vmupro_get_time_us();
             if (g_ui_dirty || ((now - g_last_ui_us) >> 10) >= 83) {
                 render_player();
