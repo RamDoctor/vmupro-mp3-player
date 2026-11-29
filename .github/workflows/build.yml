@@ -17,15 +17,19 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Fetch decoders (minimp3, dr_flac)
+      - name: Fetch decoders (minimp3, dr_flac, libhelix-aac)
         shell: bash
         run: |
-          mkdir -p main
+          mkdir -p main/helix_aac
           curl -fsSL https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h -o main/minimp3.h
           sed -i 's/mp3dec_scratch_t scratch;/static mp3dec_scratch_t scratch;/g' main/minimp3.h
           curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_flac.h -o main/dr_flac.h
-          echo "=== DR_FLAC STACK ARRAYS ==="
-          grep -nE '\[[0-9]{3,}\]' main/dr_flac.h | head -n 30 || true
+          rm -rf /tmp/codec-helix
+          git clone --depth 1 https://github.com/pschatzmann/codec-helix.git /tmp/codec-helix
+          cp /tmp/codec-helix/src/libhelix-aac/*.c main/helix_aac/
+          cp /tmp/codec-helix/src/libhelix-aac/*.h main/helix_aac/
+          cp /tmp/codec-helix/src/utils/*.c main/helix_aac/ 2>/dev/null || true
+          cp /tmp/codec-helix/src/utils/*.h main/helix_aac/ 2>/dev/null || true
 
       - name: Convert icon.png to 76x76 icon.bmp
         shell: bash
@@ -47,7 +51,7 @@ jobs:
               print(f"Converted {src} -> 76x76 icon.bmp")
           PYEOF
 
-      - name: Build AudioPlayer (MP3+FLAC+WAV)
+      - name: Build AudioPlayer (MP3+FLAC+WAV+M4A)
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
@@ -57,7 +61,7 @@ jobs:
           idf.py set-target esp32s3
           idf.py build
           echo "=== CORE LIBMAIN SYMBOLS ==="
-          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
+          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a | sort -u || true
           ./pack.sh
           cp mp3_player.vmupack out/AudioPlayer.vmupack
 
