@@ -1,4 +1,4 @@
-name: Build VMUPro MP3 Player
+name: Build VMUPro Audio Player
 
 on:
   push:
@@ -17,12 +17,15 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Fetch minimp3.h and move scratch buffer off stack
+      - name: Fetch decoders (minimp3, dr_flac, dr_wav, stb_vorbis)
         shell: bash
         run: |
           mkdir -p main
-          curl -fsSL --create-dirs https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h -o main/minimp3.h
+          curl -fsSL https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h -o main/minimp3.h
           sed -i 's/mp3dec_scratch_t scratch;/static mp3dec_scratch_t scratch;/g' main/minimp3.h
+          curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_flac.h -o main/dr_flac.h
+          curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_wav.h -o main/dr_wav.h
+          curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c -o main/stb_vorbis.c
 
       - name: Convert icon.png to 76x76 icon.bmp
         shell: bash
@@ -42,24 +45,37 @@ jobs:
               cv.alpha_composite(im, ((76 - im.width) // 2, (76 - im.height) // 2))
               cv.convert("RGB").save("icon.bmp", format="BMP")
               print(f"Converted {src} -> 76x76 icon.bmp")
-          else:
-              print("No PNG icon found, keeping existing icon.bmp")
           PYEOF
 
-      - name: Build MP3Player.vmupack
+      - name: Build AudioPlayer (MP3+FLAC+WAV) and AudioPlayer_OGG (+OGG)
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
           mkdir -p out
           chmod +x pack.sh
+
+          # 1. MP3 + FLAC + WAV
           rm -f sdkconfig
           idf.py set-target esp32s3
           idf.py build
+          echo "=== CORE LIBMAIN SYMBOLS ==="
+          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
           ./pack.sh
-          cp mp3_player.vmupack out/MP3Player.vmupack
+          cp mp3_player.vmupack out/AudioPlayer.vmupack
 
-      - name: Upload MP3Player .vmupack
+          # 2. MP3 + FLAC + WAV + OGG
+          rm -rf build sdkconfig mp3_player.vmupack
+          sed -i 's/-DNDEBUG/-DNDEBUG -DENABLE_OGG/' main/CMakeLists.txt
+          sed -i 's/"MP3 Player"/"Audio Player OGG"/' metadata.json
+          idf.py set-target esp32s3
+          idf.py build
+          echo "=== OGG LIBMAIN SYMBOLS ==="
+          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
+          ./pack.sh
+          cp mp3_player.vmupack out/AudioPlayer_OGG.vmupack
+
+      - name: Upload AudioPlayer .vmupack files
         uses: actions/upload-artifact@v4
         with:
           name: mp3-player-vmupack
-          path: "out/MP3Player.vmupack"
+          path: "out/*.vmupack"
