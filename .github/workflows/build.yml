@@ -17,16 +17,14 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Fetch decoders (minimp3, dr_flac, dr_wav, stb_vorbis)
+      - name: Fetch decoders (minimp3, dr_flac, stb_vorbis)
         shell: bash
         run: |
           mkdir -p main
           curl -fsSL https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h -o main/minimp3.h
           sed -i 's/mp3dec_scratch_t scratch;/static mp3dec_scratch_t scratch;/g' main/minimp3.h
           curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_flac.h -o main/dr_flac.h
-          curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_wav.h -o main/dr_wav.h
           curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c -o main/stb_vorbis.c
-          # Fix get_bits collision between minimp3.h and stb_vorbis.c
           sed -i 's/\bget_bits\b/vorb_get_bits/g' main/stb_vorbis.c
 
       - name: Convert icon.png to 76x76 icon.bmp
@@ -47,8 +45,6 @@ jobs:
               cv.alpha_composite(im, ((76 - im.width) // 2, (76 - im.height) // 2))
               cv.convert("RGB").save("icon.bmp", format="BMP")
               print(f"Converted {src} -> 76x76 icon.bmp")
-          else:
-              print("No PNG icon found, keeping existing icon.bmp")
           PYEOF
 
       - name: Build AudioPlayer (MP3+FLAC+WAV)
@@ -62,10 +58,12 @@ jobs:
           idf.py build
           echo "=== CORE LIBMAIN SYMBOLS ==="
           xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
+          echo "=== ELF LOADER CMAKE ==="
+          cat managed_components/espressif__elf_loader/*.cmake || true
           ./pack.sh
           cp mp3_player.vmupack out/AudioPlayer.vmupack
 
-      - name: Build AudioPlayer_OGG (+OGG)
+      - name: Check AudioPlayer_OGG build & symbols
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
