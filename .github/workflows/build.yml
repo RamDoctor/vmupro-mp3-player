@@ -17,15 +17,15 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Fetch decoders (minimp3, dr_flac, stb_vorbis)
+      - name: Fetch decoders (minimp3, dr_flac)
         shell: bash
         run: |
           mkdir -p main
           curl -fsSL https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h -o main/minimp3.h
           sed -i 's/mp3dec_scratch_t scratch;/static mp3dec_scratch_t scratch;/g' main/minimp3.h
           curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_flac.h -o main/dr_flac.h
-          curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c -o main/stb_vorbis.c
-          sed -i 's/\bget_bits\b/vorb_get_bits/g' main/stb_vorbis.c
+          echo "=== DR_FLAC STACK ARRAYS ==="
+          grep -nE '\[[0-9]{3,}\]' main/dr_flac.h | head -n 30 || true
 
       - name: Convert icon.png to 76x76 icon.bmp
         shell: bash
@@ -58,28 +58,11 @@ jobs:
           idf.py build
           echo "=== CORE LIBMAIN SYMBOLS ==="
           xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
-          echo "=== ELF LOADER CMAKE ==="
-          cat managed_components/espressif__elf_loader/*.cmake || true
           ./pack.sh
           cp mp3_player.vmupack out/AudioPlayer.vmupack
 
-      - name: Check AudioPlayer_OGG build & symbols
-        shell: bash
-        run: |
-          source /opt/esp/idf/export.sh
-          chmod +x pack.sh
-          rm -rf build sdkconfig mp3_player.vmupack
-          sed -i 's/-DNDEBUG/-DNDEBUG -DENABLE_OGG/' main/CMakeLists.txt
-          sed -i 's/"MP3 Player"/"Audio Player OGG"/' metadata.json
-          idf.py set-target esp32s3
-          idf.py build || exit 0
-          echo "=== OGG LIBMAIN SYMBOLS ==="
-          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
-          ./pack.sh || exit 0
-          cp mp3_player.vmupack out/AudioPlayer_OGG.vmupack || true
-
-      - name: Upload AudioPlayer .vmupack files
+      - name: Upload AudioPlayer .vmupack
         uses: actions/upload-artifact@v4
         with:
           name: mp3-player-vmupack
-          path: "out/*.vmupack"
+          path: "out/AudioPlayer.vmupack"
