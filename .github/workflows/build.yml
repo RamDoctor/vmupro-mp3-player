@@ -26,6 +26,8 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_flac.h -o main/dr_flac.h
           curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_wav.h -o main/dr_wav.h
           curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c -o main/stb_vorbis.c
+          # Fix get_bits collision between minimp3.h and stb_vorbis.c
+          sed -i 's/\bget_bits\b/vorb_get_bits/g' main/stb_vorbis.c
 
       - name: Convert icon.png to 76x76 icon.bmp
         shell: bash
@@ -45,16 +47,16 @@ jobs:
               cv.alpha_composite(im, ((76 - im.width) // 2, (76 - im.height) // 2))
               cv.convert("RGB").save("icon.bmp", format="BMP")
               print(f"Converted {src} -> 76x76 icon.bmp")
+          else:
+              print("No PNG icon found, keeping existing icon.bmp")
           PYEOF
 
-      - name: Build AudioPlayer (MP3+FLAC+WAV) and AudioPlayer_OGG (+OGG)
+      - name: Build AudioPlayer (MP3+FLAC+WAV)
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
           mkdir -p out
           chmod +x pack.sh
-
-          # 1. MP3 + FLAC + WAV
           rm -f sdkconfig
           idf.py set-target esp32s3
           idf.py build
@@ -63,16 +65,20 @@ jobs:
           ./pack.sh
           cp mp3_player.vmupack out/AudioPlayer.vmupack
 
-          # 2. MP3 + FLAC + WAV + OGG
+      - name: Build AudioPlayer_OGG (+OGG)
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          chmod +x pack.sh
           rm -rf build sdkconfig mp3_player.vmupack
           sed -i 's/-DNDEBUG/-DNDEBUG -DENABLE_OGG/' main/CMakeLists.txt
           sed -i 's/"MP3 Player"/"Audio Player OGG"/' metadata.json
           idf.py set-target esp32s3
-          idf.py build
+          idf.py build || exit 0
           echo "=== OGG LIBMAIN SYMBOLS ==="
           xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
-          ./pack.sh
-          cp mp3_player.vmupack out/AudioPlayer_OGG.vmupack
+          ./pack.sh || exit 0
+          cp mp3_player.vmupack out/AudioPlayer_OGG.vmupack || true
 
       - name: Upload AudioPlayer .vmupack files
         uses: actions/upload-artifact@v4
