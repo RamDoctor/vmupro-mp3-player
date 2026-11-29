@@ -241,7 +241,7 @@ static void reset_shuffle_bag(void) {
 
 static size_t io_read_cb(void *u, void *buf, size_t bytes) { return fread(buf, 1, bytes, (FILE *)u); }
 static drflac_bool32 flac_seek_cb(void *u, int off, drflac_seek_origin org) {
-    int w = (org == drflac_seek_origin_start) ? SEEK_SET : ((org == drflac_seek_origin_current) ? SEEK_CUR : SEEK_END);
+    int w = (org == DRFLAC_SEEK_SET) ? SEEK_SET : ((org == DRFLAC_SEEK_CUR) ? SEEK_CUR : SEEK_END);
     return (fseek((FILE *)u, off, w) == 0) ? DRFLAC_TRUE : DRFLAC_FALSE;
 }
 static drflac_bool32 flac_tell_cb(void *u, drflac_int64 *pCur) {
@@ -251,7 +251,7 @@ static drflac_bool32 flac_tell_cb(void *u, drflac_int64 *pCur) {
     return DRFLAC_TRUE;
 }
 static drwav_bool32 wav_seek_cb(void *u, int off, drwav_seek_origin org) {
-    int w = (org == drwav_seek_origin_start) ? SEEK_SET : ((org == drwav_seek_origin_current) ? SEEK_CUR : SEEK_END);
+    int w = (org == DRWAV_SEEK_SET) ? SEEK_SET : ((org == DRWAV_SEEK_CUR) ? SEEK_CUR : SEEK_END);
     return (fseek((FILE *)u, off, w) == 0) ? DRWAV_TRUE : DRWAV_FALSE;
 }
 static drwav_bool32 wav_tell_cb(void *u, drwav_int64 *pCur) {
@@ -711,7 +711,7 @@ static void activate_selection(void) {
         else if (g_sel == P1_MAIN) { g_page = 0; g_sel = P0_SUB; }
         else if (g_sel == P1_SHUFFLE) { g_shuffle = !g_shuffle; reset_shuffle_bag(); }
         else if (g_sel == P1_FOLDER) { g_folder_loop = !g_folder_loop; reset_shuffle_bag(); }
-        else if (g_sel == P1_EXIT) g_running = false;
+        else if (g_sel == P1_EXIT) { g_running = false; }
     }
     g_ui_dirty = true;
 }
