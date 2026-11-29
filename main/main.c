@@ -91,17 +91,6 @@ int strncmp(const char *a, const char *b, size_t n) {
     }
     return 0;
 }
-#ifdef ENABLE_OGG
-void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *)) {
-    uint8_t *b = (uint8_t *)base;
-    for (size_t i = 1; i < nmemb; i++) {
-        for (size_t j = i; j > 0 && compar(b + (j - 1) * size, b + j * size) > 0; j--) {
-            uint8_t *p1 = b + (j - 1) * size, *p2 = b + j * size;
-            for (size_t k = 0; k < size; k++) { uint8_t t = p1[k]; p1[k] = p2[k]; p2[k] = t; }
-        }
-    }
-}
-#endif
 
 #define MINIMP3_ONLY_MP3
 #define MINIMP3_NO_SIMD
@@ -113,29 +102,23 @@ void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, co
 #define DR_FLAC_NO_CRC
 #define DR_FLAC_NO_SIMD
 #define DR_FLAC_NO_WCHAR
+#define DR_FLAC_BUFFER_SIZE 1024
 #define DR_FLAC_IMPLEMENTATION
 #include "dr_flac.h"
-
-#ifdef ENABLE_OGG
-#define STB_VORBIS_NO_PUSHDATA_API
-#define get_bits vorb_get_bits
-#include "stb_vorbis.c"
-#undef get_bits
-#endif
 
 #include "vmupro_sdk.h"
 
 #define MP3_ROOT "/sdcard/mp3"
 #define INDEX_DIR "/sdcard/apps/WiFi Transfer"
-#define MAX_TRACKS 300
-#define PATH_MAX_LEN 200
+#define MAX_TRACKS 150
+#define PATH_MAX_LEN 144
 #define HIST_MAX 32
-#define IN_BUF_SIZE 16384
-#define PCM_CHUNK 1024
+#define IN_BUF_SIZE 8192
+#define PCM_CHUNK 512
 #define OUT_HZ 44100
 #define TZ_OFFSET_HOURS -5
 
-enum { FMT_NONE = 0, FMT_MP3, FMT_FLAC, FMT_WAV, FMT_OGG };
+enum { FMT_NONE = 0, FMT_MP3, FMT_FLAC, FMT_WAV };
 enum {
     P0_REW = 0, P0_PLAY, P0_FWD, P0_SUB,
     P0_PREV,    P0_NONE, P0_NEXT, P0_EXIT,
@@ -145,9 +128,6 @@ enum {
 
 static mp3dec_t *g_dec = NULL;
 static drflac *g_flac = NULL;
-#ifdef ENABLE_OGG
-static stb_vorbis *g_ogg = NULL;
-#endif
 static uint8_t *g_in_buf = NULL;
 static int16_t *g_pcm_frame = NULL, *g_mono_buf = NULL, *g_resamp_buf = NULL;
 static char (*g_tracks)[PATH_MAX_LEN] = NULL;
@@ -217,9 +197,6 @@ static int detect_format(const char *s, size_t len) {
     if (len >= 4 && my_strncasecmp(s + len - 4, ".mp3", 4) == 0) return FMT_MP3;
     if (len >= 5 && my_strncasecmp(s + len - 5, ".flac", 5) == 0) return FMT_FLAC;
     if (len >= 4 && my_strncasecmp(s + len - 4, ".wav", 4) == 0) return FMT_WAV;
-#ifdef ENABLE_OGG
-    if (len >= 4 && my_strncasecmp(s + len - 4, ".ogg", 4) == 0) return FMT_OGG;
-#endif
     return FMT_NONE;
 }
 static uint32_t next_rand(void) {
@@ -270,7 +247,6 @@ static drflac_bool32 flac_tell_cb(void *u, drflac_int64 *pCur) {
     return DRFLAC_TRUE;
 }
 
-/* Pure-integer WAV parser (8/16/24/32-bit PCM, zero double math) */
 static bool wav_open(FILE *fp) {
     uint8_t hdr[16];
     fseek(fp, 0, SEEK_SET);
@@ -283,7 +259,7 @@ static bool wav_open(FILE *fp) {
         if (memcmp(hdr, "fmt ", 4) == 0 && csz >= 16) {
             uint8_t fb[16];
             if (fread(fb, 1, 16, fp) != 16) return false;
-            if (rd_le16(fb) != 1) return false; /* PCM only */
+            if (rd_le16(fb) != 1) return false;
             g_channels = (int)rd_le16(fb + 2);
             g_sample_hz = (int)rd_le32(fb + 4);
             g_wav_bits = (int)rd_le16(fb + 14);
@@ -416,11 +392,16 @@ static void sync_track_idx(const char *path) {
     }
 }
 
+static void show_status_now(const char *msg) {
+    vmupro_display_clear(VMUPRO_COLOR_BLACK);
+    vmupro_set_font(VMUPRO_FONT_SMALL);
+    vmupro_draw_text(msg, 12, 110, VMUPRO_COLOR_YELLOW, VMUPRO_COLOR_BLACK);
+    vmupro_push_double_buffer_frame();
+}
+
 static void close_track(void) {
     if (g_flac) { drflac_close(g_flac); g_flac = NULL; }
-#ifdef ENABLE_OGG
-    if (g_ogg) { stb_vorbis_close(g_ogg); g_ogg = NULL; }
-#endif
+    if (g_dec) { free(g_dec); g_dec = NULL; }
     if (g_fp) { fclose(g_fp); g_fp = NULL; }
     vmupro_audio_clear_ring_buffer();
     g_fmt = FMT_NONE; g_playing = false; g_paused = false;
@@ -450,25 +431,24 @@ static bool open_track(const char *path) {
 
     g_fp = fp; g_file_size = fsz; g_fmt = fmt;
     if (fmt == FMT_MP3) {
+        g_dec = (mp3dec_t *)malloc(sizeof(mp3dec_t));
+        if (!g_dec) { close_track(); return false; }
         g_audio_start = skip_id3v2(g_fp); g_file_pos = g_audio_start;
         mp3dec_init(g_dec); g_sample_hz = 44100; g_bitrate = 128;
     } else if (fmt == FMT_FLAC) {
+        show_status_now("Opening FLAC...");
         g_flac = drflac_open(io_read_cb, flac_seek_cb, flac_tell_cb, g_fp, NULL);
-        if (!g_flac) { close_track(); return false; }
+        if (!g_flac || g_flac->channels == 0 || g_flac->channels > 2 || g_flac->sampleRate == 0) {
+            show_status_now("FLAC open failed/OOM");
+            vmupro_sleep_ms(800);
+            close_track();
+            return false;
+        }
         g_sample_hz = (int)g_flac->sampleRate; g_channels = (int)g_flac->channels;
         g_total_pcm_frames = g_flac->totalPCMFrameCount; g_cur_pcm_frame = 0;
     } else if (fmt == FMT_WAV) {
         if (!wav_open(g_fp)) { close_track(); return false; }
     }
-#ifdef ENABLE_OGG
-    else if (fmt == FMT_OGG) {
-        int err = 0; g_ogg = stb_vorbis_open_file(g_fp, 0, &err, NULL);
-        if (!g_ogg) { close_track(); return false; }
-        stb_vorbis_info vi = stb_vorbis_get_info(g_ogg);
-        g_sample_hz = (int)vi.sample_rate; g_channels = vi.channels;
-        g_total_pcm_frames = stb_vorbis_stream_length_in_samples(g_ogg); g_cur_pcm_frame = 0;
-    }
-#endif
     strncpy(g_cur_path, norm, sizeof(g_cur_path) - 1); g_cur_path[sizeof(g_cur_path) - 1] = '\0';
     strncpy(g_cur_name, base_filename(norm), sizeof(g_cur_name) - 1); g_cur_name[sizeof(g_cur_name) - 1] = '\0';
     sync_track_idx(g_cur_path);
@@ -525,7 +505,7 @@ static void step_track(int dir) {
 static void seek_seconds(int delta_sec) {
     if (!g_fp) return;
     vmupro_audio_clear_ring_buffer();
-    if (g_fmt == FMT_MP3) {
+    if (g_fmt == FMT_MP3 && g_dec) {
         int kbps = (g_bitrate > 0) ? g_bitrate : 128;
         long target = (g_file_pos - (g_in_len - g_in_pos)) + (long)delta_sec * (long)(kbps * 125);
         if (target < g_audio_start) target = g_audio_start;
@@ -542,9 +522,6 @@ static void seek_seconds(int delta_sec) {
             long fbytes = (long)g_channels * (long)(g_wav_bits / 8);
             fseek(g_fp, g_wav_data_off + (long)tgt * fbytes, SEEK_SET);
         }
-#ifdef ENABLE_OGG
-        else if (g_fmt == FMT_OGG && g_ogg) stb_vorbis_seek(g_ogg, (unsigned int)tgt);
-#endif
         g_cur_pcm_frame = (uint64_t)tgt;
     }
     g_phase = 0; g_prev_sample = 0; reset_audio_clock(); g_ui_dirty = true;
@@ -555,11 +532,7 @@ static bool browse_for_audio(char *out_path) {
     vmupro_stop_double_buffer_renderer();
     vmupro_emubrowser_settings_t st = vmupro_emubrowser_defaults();
     st.title = "Select Audio"; st.rootPath = MP3_ROOT;
-#ifdef ENABLE_OGG
-    st.filterExtension = ".mp3,.MP3,.flac,.FLAC,.wav,.WAV,.ogg,.OGG";
-#else
     st.filterExtension = ".mp3,.MP3,.flac,.FLAC,.wav,.WAV";
-#endif
     st.showFiles = true; st.showFolders = true; st.showIcons = true;
     out_path[0] = '\0';
     if (vmupro_emubrowser_init(st) == VMUPRO_EMUBROWSER_OK) vmupro_emubrowser_render_contents(out_path);
@@ -599,7 +572,7 @@ static void output_pcm_chunk(int samples, int ch) {
     if (g_sample_hz != OUT_HZ) {
         uint32_t step = (((uint32_t)g_sample_hz << 12) / (OUT_HZ >> 4));
         out_cnt = 0; uint32_t limit = (uint32_t)samples << 16;
-        while (g_phase < limit && out_cnt < 4096) {
+        while (g_phase < limit && out_cnt < 2304) {
             int idx = (int)(g_phase >> 16);
             int16_t s0 = (idx == 0) ? g_prev_sample : g_mono_buf[idx - 1], s1 = g_mono_buf[idx];
             g_resamp_buf[out_cnt++] = (int16_t)(s0 + (((int32_t)(s1 - s0) * (int32_t)(g_phase & 0xFFFF)) >> 16));
@@ -635,7 +608,7 @@ static void pump_audio(void) {
 
     int frames_sent = 0;
     while (frames_sent < 2 && g_samples_fed < max_allowed) {
-        if (g_fmt == FMT_MP3) {
+        if (g_fmt == FMT_MP3 && g_dec) {
             if (g_in_len - g_in_pos < 2048) {
                 int rem = g_in_len - g_in_pos;
                 if (rem > 0 && g_in_pos > 0) memmove(g_in_buf, g_in_buf + g_in_pos, (size_t)rem);
@@ -656,9 +629,6 @@ static void pump_audio(void) {
             int got = 0;
             if (g_fmt == FMT_FLAC && g_flac) got = (int)drflac_read_pcm_frames_s16(g_flac, PCM_CHUNK, g_pcm_frame);
             else if (g_fmt == FMT_WAV) got = wav_read_s16(PCM_CHUNK);
-#ifdef ENABLE_OGG
-            else if (g_fmt == FMT_OGG && g_ogg) got = stb_vorbis_get_samples_short_interleaved(g_ogg, g_channels, g_pcm_frame, PCM_CHUNK * g_channels);
-#endif
             if (got <= 0) { handle_track_eof(); return; }
             g_cur_pcm_frame += (uint64_t)got;
             output_pcm_chunk(got, g_channels);
@@ -723,7 +693,7 @@ static void render_player(void) {
     vmupro_snprintf(info_str, sizeof(info_str), "%s -%02u:%02u", st_str, (unsigned)(rem_sec / 60U), (unsigned)(rem_sec % 60U));
     vmupro_draw_text(info_str, 10, 84, st_col, VMUPRO_COLOR_BLACK);
     if (g_fp) {
-        const char *fn = (g_fmt == FMT_FLAC) ? "FLAC" : (g_fmt == FMT_WAV) ? "WAV" : (g_fmt == FMT_OGG) ? "OGG" : "MP3";
+        const char *fn = (g_fmt == FMT_FLAC) ? "FLAC" : (g_fmt == FMT_WAV) ? "WAV" : "MP3";
         vmupro_snprintf(info_str, sizeof(info_str), "%dHz %s", g_sample_hz, fn);
         vmupro_draw_text(info_str, 134, 84, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
     }
@@ -784,13 +754,12 @@ static void activate_selection(void) {
 }
 
 void app_main(void) {
-    g_dec = (mp3dec_t *)malloc(sizeof(mp3dec_t));
     g_in_buf = (uint8_t *)malloc(IN_BUF_SIZE);
-    g_pcm_frame = (int16_t *)malloc(4096 * sizeof(int16_t));
-    g_mono_buf = (int16_t *)malloc(2048 * sizeof(int16_t));
-    g_resamp_buf = (int16_t *)malloc(4096 * sizeof(int16_t));
+    g_pcm_frame = (int16_t *)malloc(2304 * sizeof(int16_t));
+    g_mono_buf = (int16_t *)malloc(1152 * sizeof(int16_t));
+    g_resamp_buf = (int16_t *)malloc(2304 * sizeof(int16_t));
     g_tracks = (char (*)[PATH_MAX_LEN])malloc((size_t)MAX_TRACKS * PATH_MAX_LEN);
-    if (!g_dec || !g_in_buf || !g_pcm_frame || !g_mono_buf || !g_resamp_buf || !g_tracks) return;
+    if (!g_in_buf || !g_pcm_frame || !g_mono_buf || !g_resamp_buf || !g_tracks) return;
 
     sync_net_clock_once();
     load_playlist_from_index();
@@ -845,6 +814,6 @@ void app_main(void) {
     if (g_sleeping) vmupro_set_global_brightness(g_saved_bright);
     vmupro_stop_double_buffer_renderer();
     vmupro_audio_exit_listen_mode();
-    free(g_dec); free(g_in_buf); free(g_pcm_frame); free(g_mono_buf); free(g_resamp_buf); free(g_tracks);
+    free(g_in_buf); free(g_pcm_frame); free(g_mono_buf); free(g_resamp_buf); free(g_tracks);
 }
 /* END OF MAIN.C */
