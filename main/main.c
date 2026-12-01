@@ -136,10 +136,11 @@ typedef struct {
     uint32_t stsz_const, stsz_count, stco_count, stsc_count;
     long stsz_off, stco_off, stsc_off;
     bool stco_is64;
-    uint32_t sample_rate, channels, aac_profile;
+    uint8_t sr_idx, channels;
+    uint32_t sample_rate;
     uint32_t cur_sample, batch_start, batch_len, batch_pos;
     uint32_t batch_off[M4A_BATCH], batch_sz[M4A_BATCH];
-    /* Sequential chunk cursor to prevent seeking from 0 every frame */
+    /* Sequential chunk cursor */
     uint32_t cur_c_idx, cur_s_base, cur_sc_i, cur_spc, cur_nxt_fc;
 } m4a_state_t;
 
@@ -320,8 +321,27 @@ static int wav_read_s16(int want_frames) {
 }
 
 /* --- Streaming MP4 (.m4a AAC-LC) Box Demuxer --- */
-static void parse_esds_asc(const uint8_t *b, int len) {
+static uint8_t get_sr_index(uint32_t hz) {
     static const uint32_t srates[12] = {96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000};
+    for (uint8_t i = 0; i < 12; i++) {
+        if (hz >= srates[i] - 1000 && hz <= srates[i] + 1000) return i;
+    }
+    return 4; /* Default to 44.1 kHz */
+}
+
+/* Builds 7-byte standard ADTS header so Helix AAC stays in safe ADTS mode */
+static void make_adts_header(uint8_t *h, int raw_len, uint8_t sr_idx, uint8_t ch) {
+    int total_len = raw_len + 7;
+    h[0] = 0xFF;
+    h[1] = 0xF1; /* 12-bit syncword 0xFFF, MPEG-4, layer 0, no CRC (7 bytes) */
+    h[2] = (uint8_t)((1 << 6) | ((sr_idx & 0x0F) << 2) | ((ch >> 2) & 1));
+    h[3] = (uint8_t)(((ch & 3) << 6) | ((total_len >> 11) & 3));
+    h[4] = (uint8_t)((total_len >> 3) & 0xFF);
+    h[5] = (uint8_t)(((total_len & 7) << 5) | 0x1F);
+    h[6] = 0xFC;
+}
+
+static void parse_esds_asc(const uint8_t *b, int len) {
     int pos = 4;
     while (pos + 2 < len) {
         uint8_t tag = b[pos++];
@@ -344,9 +364,8 @@ static void parse_esds_asc(const uint8_t *b, int len) {
                 uint8_t b0 = b[pos], b1 = b[pos + 1];
                 uint8_t fi = ((b0 & 0x07) << 1) | ((b1 >> 7) & 0x01);
                 uint8_t ch = (b1 >> 3) & 0x0F;
-                if (fi < 12) g_m4a.sample_rate = srates[fi];
+                if (fi < 12) g_m4a.sr_idx = fi;
                 if (ch >= 1 && ch <= 2) g_m4a.channels = ch;
-                g_m4a.aac_profile = AAC_PROFILE_LC;
             }
             return;
         } else {
@@ -355,16 +374,23 @@ static void parse_esds_asc(const uint8_t *b, int len) {
     }
 }
 
-static void parse_mp4a_entry(FILE *fp, uint64_t start, uint64_t end) {
-    if (start + 28 > end) return;
-    uint8_t hdr[28];
-    fseek(fp, (long)start, SEEK_SET);
-    if (fread(hdr, 1, 28, fp) != 28) return;
-    g_m4a.channels = rd_be16(hdr + 16);
-    g_m4a.sample_rate = rd_be16(hdr + 24);
-    g_m4a.aac_profile = AAC_PROFILE_LC;
+static void parse_mp4a_entry(FILE *fp, uint64_t box_start, uint64_t end) {
+    if (box_start + 36 > end) return;
+    uint8_t hdr[36];
+    fseek(fp, (long)box_start, SEEK_SET);
+    if (fread(hdr, 1, 36, fp) != 36) return;
+    /* In AudioSampleEntry, channelcount is at offset 24, samplerate (16.16) at offset 32 */
+    g_m4a.channels = rd_be16(hdr + 24);
+    uint32_t hz = rd_be32(hdr + 32) >> 16;
+    if (hz > 0) {
+        g_m4a.sample_rate = hz;
+        g_m4a.sr_idx = get_sr_index(hz);
+    }
+    if (g_m4a.channels == 0 || g_m4a.channels > 2) g_m4a.channels = 2;
     g_m4a.found_mp4a = true;
-    uint64_t p = start + 28;
+
+    /* Scan child boxes inside mp4a for esds */
+    uint64_t p = box_start + 36;
     while (p + 8 <= end) {
         uint8_t bh[8]; fseek(fp, (long)p, SEEK_SET);
         if (fread(bh, 1, 8, fp) != 8) break;
@@ -374,8 +400,6 @@ static void parse_mp4a_entry(FILE *fp, uint64_t start, uint64_t end) {
             uint8_t eb[256];
             if (fread(eb, 1, bsz - 8, fp) == bsz - 8) parse_esds_asc(eb, (int)(bsz - 8));
             break;
-        } else if (memcmp(bh + 4, "wave", 4) == 0) {
-            p += 8; continue;
         }
         p += bsz;
     }
@@ -407,7 +431,7 @@ static void m4a_scan_boxes(FILE *fp, uint64_t start, uint64_t end, int depth) {
             uint8_t sd[16]; fseek(fp, (long)(pay + 8), SEEK_SET);
             if (fread(sd, 1, 8, fp) == 8 && memcmp(sd + 4, "mp4a", 4) == 0) {
                 uint32_t esz = rd_be32(sd);
-                if (esz >= 36 && pay + 8 + esz <= nxt) parse_mp4a_entry(fp, pay + 16, pay + 8 + esz);
+                if (esz >= 36 && pay + 8 + esz <= nxt) parse_mp4a_entry(fp, pay + 8, pay + 8 + esz);
             }
         } else if (memcmp(tp, "stsz", 4) == 0 && pay + 12 <= nxt) {
             uint8_t s[12]; fseek(fp, (long)pay, SEEK_SET);
@@ -465,11 +489,10 @@ static void m4a_fill_batch(uint32_t start_s) {
     g_m4a.batch_start = start_s; g_m4a.batch_pos = 0; g_m4a.batch_len = 0;
     if (start_s >= g_m4a.stsz_count || g_m4a.stsc_count == 0) return;
 
-    /* If seeking backwards or jumping ahead, reset cursor */
     if (start_s < g_m4a.cur_s_base) m4a_reset_cursor();
 
     uint8_t sc[12];
-    /* Advance chunk index forward to find the chunk containing start_s */
+    /* Advance chunk cursor forward. In stsc, first_chunk is 1-based */
     while (g_m4a.cur_c_idx < g_m4a.stco_count) {
         while (g_m4a.cur_c_idx + 1 >= g_m4a.cur_nxt_fc) {
             fseek(g_fp, g_m4a.stsc_off + (long)g_m4a.cur_sc_i * 12L, SEEK_SET);
@@ -515,22 +538,20 @@ static void m4a_fill_batch(uint32_t start_s) {
 
 static bool m4a_open(FILE *fp, size_t fsz) {
     memset(&g_m4a, 0, sizeof(g_m4a));
+    g_m4a.channels = 2;
+    g_m4a.sample_rate = 44100;
+    g_m4a.sr_idx = 4;
+
     m4a_scan_boxes(fp, 0, (uint64_t)fsz, 0);
     if (!g_m4a.found_mp4a || g_m4a.stsz_count == 0 || g_m4a.stco_count == 0 || g_m4a.stsc_count == 0) return false;
-    if (g_m4a.channels == 0 || g_m4a.channels > 2 || g_m4a.sample_rate == 0) return false;
 
     g_aac = AACInitDecoder();
     if (!g_aac) return false;
 
-    AACFrameInfo fi; memset(&fi, 0, sizeof(fi));
-    fi.nChans = (int)g_m4a.channels;
-    fi.sampRateCore = (int)g_m4a.sample_rate;
-    fi.profile = AAC_PROFILE_LC;
-    AACSetRawBlockParams(g_aac, 0, &fi);
-
     m4a_reset_cursor();
-    g_sample_hz = (int)g_m4a.sample_rate;
-    g_channels = (int)g_m4a.channels;
+    static const uint32_t srates[12] = {96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000};
+    g_sample_hz = (g_m4a.sr_idx < 12) ? (int)srates[g_m4a.sr_idx] : 44100;
+    g_channels = (g_m4a.channels > 0 && g_m4a.channels <= 2) ? (int)g_m4a.channels : 2;
     g_total_pcm_frames = (uint64_t)g_m4a.stsz_count * 1024ULL;
     g_cur_pcm_frame = 0;
     return true;
@@ -782,11 +803,17 @@ static void pump_audio(void) {
             uint32_t foff = g_m4a.batch_off[g_m4a.batch_pos];
             uint32_t fsz = g_m4a.batch_sz[g_m4a.batch_pos];
             g_m4a.batch_pos++; g_m4a.cur_sample++; g_cur_pcm_frame += 1024ULL;
-            if (fsz == 0 || fsz > IN_BUF_SIZE) continue;
+            if (fsz == 0 || fsz > IN_BUF_SIZE - 16) continue;
             fseek(g_fp, (long)foff, SEEK_SET);
-            if (fread(g_in_buf, 1, fsz, g_fp) != fsz) { handle_track_eof(); return; }
+
+            /* Prefix raw AAC frame with 7-byte ADTS header for safe ADTS decoding */
+            make_adts_header(g_in_buf, (int)fsz, g_m4a.sr_idx, g_m4a.channels);
+            if (fread(g_in_buf + 7, 1, fsz, g_fp) != fsz) { handle_track_eof(); return; }
+            /* Pad with zeros to prevent bitstream over-read */
+            memset(g_in_buf + 7 + fsz, 0, 8);
+
             unsigned char *in_p = g_in_buf;
-            int left = (int)fsz;
+            int left = (int)fsz + 7;
             int err = AACDecode(g_aac, &in_p, &left, g_pcm_frame);
             if (err == ERR_AAC_NONE) {
                 AACFrameInfo afi; AACGetLastFrameInfo(g_aac, &afi);
@@ -895,14 +922,22 @@ static void render_player(void) {
 
     vmupro_draw_text("A:OK B:Files Mode+B:Play", 10, 220, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
     vmupro_push_double_buffer_frame();
-    g_ui_dirty = false; g_last_ui_us = now_us;
+    g_ui_dirty = false;
+    g_last_ui_us = now_us;
 }
 
 static void move_sel(int dcol, int drow) {
     int col = g_sel % 4, row = g_sel / 4;
-    if (dcol != 0) { col = (col + dcol + 4) % 4; if (row == 1 && col == 1) col = (col + dcol + 4) % 4; }
-    if (drow != 0) { row = (row + 1) % 2; if (row == 1 && col == 1) col = 0; }
-    g_sel = row * 4 + col; g_ui_dirty = true;
+    if (dcol != 0) {
+        col = (col + dcol + 4) % 4;
+        if (row == 1 && col == 1) col = (col + dcol + 4) % 4;
+    }
+    if (drow != 0) {
+        row = (row + 1) % 2;
+        if (row == 1 && col == 1) col = 0;
+    }
+    g_sel = row * 4 + col;
+    g_ui_dirty = true;
 }
 
 static void activate_selection(void) {
@@ -917,7 +952,7 @@ static void activate_selection(void) {
     } else {
         if (g_sel == P1_VOLDN) { change_volume(-10); return; }
         else if (g_sel == P1_VOLUP) { change_volume(10); return; }
-        else if (g_sel == P1_LOOP) g_loop = !g_loop;
+        else if (g_sel == P1_LOOP) { g_loop = !g_loop; }
         else if (g_sel == P1_MAIN) { g_page = 0; g_sel = P0_SUB; }
         else if (g_sel == P1_SHUFFLE) { g_shuffle = !g_shuffle; reset_shuffle_bag(); }
         else if (g_sel == P1_FOLDER) { g_folder_loop = !g_folder_loop; reset_shuffle_bag(); }
@@ -1019,7 +1054,6 @@ static void get_clock_str(char *out, size_t max_len) {
 
 void app_main(void) {
     g_in_buf = (uint8_t *)malloc(IN_BUF_SIZE);
-    /* Sized for max AAC output (4096 samples = 8192 bytes) to eliminate buffer overflow */
     g_pcm_frame = (int16_t *)malloc(4096 * sizeof(int16_t));
     g_mono_buf = (int16_t *)malloc(2048 * sizeof(int16_t));
     g_resamp_buf = (int16_t *)malloc(4096 * sizeof(int16_t));
