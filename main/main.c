@@ -117,7 +117,7 @@ int strncmp(const char *a, const char *b, size_t n) {
 #define MAX_TRACKS 150
 #define PATH_MAX_LEN 144
 #define HIST_MAX 32
-#define IN_BUF_SIZE 8192
+#define IN_BUF_SIZE 4096
 #define PCM_CHUNK 512
 #define M4A_BATCH 16
 #define OUT_HZ 44100
@@ -139,6 +139,8 @@ typedef struct {
     uint32_t sample_rate, channels, aac_profile;
     uint32_t cur_sample, batch_start, batch_len, batch_pos;
     uint32_t batch_off[M4A_BATCH], batch_sz[M4A_BATCH];
+    /* Sequential chunk cursor to prevent seeking from 0 every frame */
+    uint32_t cur_c_idx, cur_s_base, cur_sc_i, cur_spc, cur_nxt_fc;
 } m4a_state_t;
 
 /* --- Forward Declarations --- */
@@ -380,7 +382,7 @@ static void parse_mp4a_entry(FILE *fp, uint64_t start, uint64_t end) {
 }
 
 static void m4a_scan_boxes(FILE *fp, uint64_t start, uint64_t end, int depth) {
-    if (depth > 8) return;
+    if (depth > 6) return;
     uint64_t pos = start;
     while (pos + 8 <= end) {
         uint8_t bh[16]; fseek(fp, (long)pos, SEEK_SET);
@@ -449,47 +451,58 @@ static uint32_t m4a_get_chunk_off(uint32_t chunk_idx) {
     return (fread(b, 1, 4, g_fp) == 4) ? rd_be32(b) : 0;
 }
 
+static void m4a_reset_cursor(void) {
+    g_m4a.cur_c_idx = 0; g_m4a.cur_s_base = 0; g_m4a.cur_sc_i = 1;
+    g_m4a.cur_spc = 1; g_m4a.cur_nxt_fc = 0xFFFFFFFFU;
+    if (g_m4a.stsc_count > 0) {
+        uint8_t sc[12]; fseek(g_fp, g_m4a.stsc_off, SEEK_SET);
+        if (fread(sc, 1, 12, g_fp) == 12) g_m4a.cur_spc = rd_be32(sc + 4);
+        if (g_m4a.stsc_count > 1 && fread(sc, 1, 12, g_fp) == 12) g_m4a.cur_nxt_fc = rd_be32(sc);
+    }
+}
+
 static void m4a_fill_batch(uint32_t start_s) {
     g_m4a.batch_start = start_s; g_m4a.batch_pos = 0; g_m4a.batch_len = 0;
     if (start_s >= g_m4a.stsz_count || g_m4a.stsc_count == 0) return;
 
-    uint32_t s_base = 0, c_idx = 0, spc = 1;
-    uint32_t cur_spc = 1;
+    /* If seeking backwards or jumping ahead, reset cursor */
+    if (start_s < g_m4a.cur_s_base) m4a_reset_cursor();
+
     uint8_t sc[12];
-    fseek(g_fp, g_m4a.stsc_off, SEEK_SET);
-    if (fread(sc, 1, 12, g_fp) == 12) { cur_spc = rd_be32(sc + 4); }
-    uint32_t sc_i = 1, nxt_fc = 0xFFFFFFFFU;
-    if (sc_i < g_m4a.stsc_count && fread(sc, 1, 12, g_fp) == 12) nxt_fc = rd_be32(sc);
-
-    while (c_idx < g_m4a.stco_count) {
-        while (c_idx + 1 >= nxt_fc) {
-            cur_spc = rd_be32(sc + 4); sc_i++;
-            if (sc_i < g_m4a.stsc_count && fread(sc, 1, 12, g_fp) == 12) nxt_fc = rd_be32(sc);
-            else nxt_fc = 0xFFFFFFFFU;
+    /* Advance chunk index forward to find the chunk containing start_s */
+    while (g_m4a.cur_c_idx < g_m4a.stco_count) {
+        while (g_m4a.cur_c_idx + 1 >= g_m4a.cur_nxt_fc) {
+            fseek(g_fp, g_m4a.stsc_off + (long)g_m4a.cur_sc_i * 12L, SEEK_SET);
+            if (fread(sc, 1, 12, g_fp) == 12) {
+                g_m4a.cur_spc = rd_be32(sc + 4); g_m4a.cur_sc_i++;
+                if (g_m4a.cur_sc_i < g_m4a.stsc_count && fread(sc, 1, 12, g_fp) == 12) g_m4a.cur_nxt_fc = rd_be32(sc);
+                else g_m4a.cur_nxt_fc = 0xFFFFFFFFU;
+            } else break;
         }
-        spc = cur_spc;
-        if (s_base + spc > start_s) break;
-        s_base += spc; c_idx++;
+        if (g_m4a.cur_s_base + g_m4a.cur_spc > start_s) break;
+        g_m4a.cur_s_base += g_m4a.cur_spc;
+        g_m4a.cur_c_idx++;
     }
-    if (c_idx >= g_m4a.stco_count) return;
+    if (g_m4a.cur_c_idx >= g_m4a.stco_count) return;
 
-    uint32_t off = m4a_get_chunk_off(c_idx);
-    for (uint32_t k = s_base; k < start_s; k++) off += m4a_get_sample_sz(k);
+    uint32_t off = m4a_get_chunk_off(g_m4a.cur_c_idx);
+    for (uint32_t k = g_m4a.cur_s_base; k < start_s; k++) off += m4a_get_sample_sz(k);
 
-    uint32_t s = start_s, in_chunk = start_s - s_base;
+    uint32_t s = start_s, in_chunk = start_s - g_m4a.cur_s_base;
     while (g_m4a.batch_len < M4A_BATCH && s < g_m4a.stsz_count) {
-        if (in_chunk >= spc) {
-            c_idx++;
-            if (c_idx >= g_m4a.stco_count) break;
-            if (c_idx + 1 >= nxt_fc) {
-                fseek(g_fp, g_m4a.stsc_off + (long)sc_i * 12L, SEEK_SET);
+        if (in_chunk >= g_m4a.cur_spc) {
+            g_m4a.cur_s_base += g_m4a.cur_spc;
+            g_m4a.cur_c_idx++;
+            if (g_m4a.cur_c_idx >= g_m4a.stco_count) break;
+            if (g_m4a.cur_c_idx + 1 >= g_m4a.cur_nxt_fc) {
+                fseek(g_fp, g_m4a.stsc_off + (long)g_m4a.cur_sc_i * 12L, SEEK_SET);
                 if (fread(sc, 1, 12, g_fp) == 12) {
-                    spc = rd_be32(sc + 4); sc_i++;
-                    if (sc_i < g_m4a.stsc_count && fread(sc, 1, 12, g_fp) == 12) nxt_fc = rd_be32(sc);
-                    else nxt_fc = 0xFFFFFFFFU;
+                    g_m4a.cur_spc = rd_be32(sc + 4); g_m4a.cur_sc_i++;
+                    if (g_m4a.cur_sc_i < g_m4a.stsc_count && fread(sc, 1, 12, g_fp) == 12) g_m4a.cur_nxt_fc = rd_be32(sc);
+                    else g_m4a.cur_nxt_fc = 0xFFFFFFFFU;
                 }
             }
-            off = m4a_get_chunk_off(c_idx);
+            off = m4a_get_chunk_off(g_m4a.cur_c_idx);
             in_chunk = 0;
         }
         uint32_t fsz = m4a_get_sample_sz(s);
@@ -505,13 +518,17 @@ static bool m4a_open(FILE *fp, size_t fsz) {
     m4a_scan_boxes(fp, 0, (uint64_t)fsz, 0);
     if (!g_m4a.found_mp4a || g_m4a.stsz_count == 0 || g_m4a.stco_count == 0 || g_m4a.stsc_count == 0) return false;
     if (g_m4a.channels == 0 || g_m4a.channels > 2 || g_m4a.sample_rate == 0) return false;
+
     g_aac = AACInitDecoder();
     if (!g_aac) return false;
+
     AACFrameInfo fi; memset(&fi, 0, sizeof(fi));
     fi.nChans = (int)g_m4a.channels;
     fi.sampRateCore = (int)g_m4a.sample_rate;
     fi.profile = AAC_PROFILE_LC;
     AACSetRawBlockParams(g_aac, 0, &fi);
+
+    m4a_reset_cursor();
     g_sample_hz = (int)g_m4a.sample_rate;
     g_channels = (int)g_m4a.channels;
     g_total_pcm_frames = (uint64_t)g_m4a.stsz_count * 1024ULL;
@@ -698,6 +715,7 @@ static void toggle_play_pause(void) {
 }
 
 static void output_pcm_chunk(int samples, int ch) {
+    if (samples > 2048) samples = 2048;
     if (ch >= 2) {
         for (int i = 0; i < samples; i++) g_mono_buf[i] = (int16_t)(((int32_t)g_pcm_frame[ch * i] + (int32_t)g_pcm_frame[ch * i + 1]) >> 1);
     } else {
@@ -707,7 +725,7 @@ static void output_pcm_chunk(int samples, int ch) {
     if (g_sample_hz != OUT_HZ) {
         uint32_t step = (((uint32_t)g_sample_hz << 12) / (OUT_HZ >> 4));
         out_cnt = 0; uint32_t limit = (uint32_t)samples << 16;
-        while (g_phase < limit && out_cnt < 2304) {
+        while (g_phase < limit && out_cnt < 4096) {
             int idx = (int)(g_phase >> 16);
             int16_t s0 = (idx == 0) ? g_prev_sample : g_mono_buf[idx - 1], s1 = g_mono_buf[idx];
             g_resamp_buf[out_cnt++] = (int16_t)(s0 + (((int32_t)(s1 - s0) * (int32_t)(g_phase & 0xFFFF)) >> 16));
@@ -773,7 +791,10 @@ static void pump_audio(void) {
             if (err == ERR_AAC_NONE) {
                 AACFrameInfo afi; AACGetLastFrameInfo(g_aac, &afi);
                 if (afi.sampRateOut > 0) g_sample_hz = afi.sampRateOut;
-                if (afi.nChans > 0 && afi.outputSamps > 0) output_pcm_chunk(afi.outputSamps / afi.nChans, afi.nChans);
+                if (afi.nChans > 0 && afi.outputSamps > 0) {
+                    int samples_per_ch = afi.outputSamps / afi.nChans;
+                    output_pcm_chunk(samples_per_ch, afi.nChans);
+                }
             } else {
                 AACFlushCodec(g_aac);
             }
@@ -998,9 +1019,10 @@ static void get_clock_str(char *out, size_t max_len) {
 
 void app_main(void) {
     g_in_buf = (uint8_t *)malloc(IN_BUF_SIZE);
-    g_pcm_frame = (int16_t *)malloc(2304 * sizeof(int16_t));
-    g_mono_buf = (int16_t *)malloc(1152 * sizeof(int16_t));
-    g_resamp_buf = (int16_t *)malloc(2304 * sizeof(int16_t));
+    /* Sized for max AAC output (4096 samples = 8192 bytes) to eliminate buffer overflow */
+    g_pcm_frame = (int16_t *)malloc(4096 * sizeof(int16_t));
+    g_mono_buf = (int16_t *)malloc(2048 * sizeof(int16_t));
+    g_resamp_buf = (int16_t *)malloc(4096 * sizeof(int16_t));
     g_tracks = (char (*)[PATH_MAX_LEN])malloc((size_t)MAX_TRACKS * PATH_MAX_LEN);
     if (!g_in_buf || !g_pcm_frame || !g_mono_buf || !g_resamp_buf || !g_tracks) return;
 
