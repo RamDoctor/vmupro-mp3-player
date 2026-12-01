@@ -17,36 +17,14 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Fetch decoders (minimp3, dr_flac, libhelix-aac)
+      - name: Fetch decoders (minimp3, dr_flac)
         shell: bash
         run: |
-          mkdir -p main/helix_aac
+          mkdir -p main
+          rm -rf main/helix_aac
           curl -fsSL https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h -o main/minimp3.h
           sed -i 's/mp3dec_scratch_t scratch;/static mp3dec_scratch_t scratch;/g' main/minimp3.h
           curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_flac.h -o main/dr_flac.h
-          rm -rf /tmp/audio
-          git clone --depth 1 https://github.com/earlephilhower/ESP8266Audio.git /tmp/audio
-          cp /tmp/audio/src/libhelix-aac/* main/helix_aac/
-
-          # Provide dummy Arduino.h / pgmspace.h for Helix PROGMEM tables
-          cat << 'EOF' > main/helix_aac/Arduino.h
-          #pragma once
-          #include <stdint.h>
-          #include <stddef.h>
-          #ifndef PROGMEM
-          #define PROGMEM
-          #endif
-          #ifndef pgm_read_byte
-          #define pgm_read_byte(p) (*(const uint8_t *)(p))
-          #endif
-          #ifndef pgm_read_word
-          #define pgm_read_word(p) (*(const uint16_t *)(p))
-          #endif
-          #ifndef pgm_read_dword
-          #define pgm_read_dword(p) (*(const uint32_t *)(p))
-          #endif
-          EOF
-          cp main/helix_aac/Arduino.h main/helix_aac/pgmspace.h
 
       - name: Convert icon.png to 76x76 icon.bmp
         shell: bash
@@ -65,12 +43,12 @@ jobs:
               cv = Image.new("RGBA", (76, 76), (0, 0, 0, 255))
               cv.alpha_composite(im, ((76 - im.width) // 2, (76 - im.height) // 2))
               cv.convert("RGB").save("icon.bmp", format="BMP")
-              print(f"Converted {src} -> icon.bmp")
+              print(f"Converted {src} -> 76x76 icon.bmp")
           else:
               print("No PNG icon found, keeping existing icon.bmp")
           PYEOF
 
-      - name: Build AudioPlayer (MP3+FLAC+WAV+M4A)
+      - name: Build AudioPlayer (MP3+FLAC+WAV)
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
