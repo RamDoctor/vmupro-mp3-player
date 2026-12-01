@@ -106,6 +106,9 @@ int strncmp(const char *a, const char *b, size_t n) {
 #define DR_FLAC_IMPLEMENTATION
 #include "dr_flac.h"
 
+#ifndef ARDUINO
+#define ARDUINO
+#endif
 #include "aacdec.h"
 #include "vmupro_sdk.h"
 
@@ -137,6 +140,16 @@ typedef struct {
     uint32_t cur_sample, batch_start, batch_len, batch_pos;
     uint32_t batch_off[M4A_BATCH], batch_sz[M4A_BATCH];
 } m4a_state_t;
+
+/* --- Forward Declarations --- */
+static void sync_track_idx(const char *path);
+static void load_playlist_from_index(void);
+static void get_clock_str(char *out, size_t max_len);
+static void sync_net_clock_once(void);
+static void reset_audio_clock(void);
+static void reset_shuffle_bag(void);
+static bool open_track(const char *path);
+static void close_track(void);
 
 static mp3dec_t *g_dec = NULL;
 static drflac *g_flac = NULL;
@@ -307,7 +320,7 @@ static int wav_read_s16(int want_frames) {
 /* --- Streaming MP4 (.m4a AAC-LC) Box Demuxer --- */
 static void parse_esds_asc(const uint8_t *b, int len) {
     static const uint32_t srates[12] = {96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000};
-    int pos = 4; /* skip version/flags */
+    int pos = 4;
     while (pos + 2 < len) {
         uint8_t tag = b[pos++];
         uint32_t sz = 0;
@@ -327,12 +340,11 @@ static void parse_esds_asc(const uint8_t *b, int len) {
         } else if (tag == 0x05) {
             if (sz >= 2 && pos + 2 <= len) {
                 uint8_t b0 = b[pos], b1 = b[pos + 1];
-                uint8_t aot = (b0 >> 3) & 0x1F;
                 uint8_t fi = ((b0 & 0x07) << 1) | ((b1 >> 7) & 0x01);
                 uint8_t ch = (b1 >> 3) & 0x0F;
                 if (fi < 12) g_m4a.sample_rate = srates[fi];
                 if (ch >= 1 && ch <= 2) g_m4a.channels = ch;
-                g_m4a.aac_profile = (aot == 5 || aot == 29) ? AAC_PROFILE_HE : AAC_PROFILE_LC;
+                g_m4a.aac_profile = AAC_PROFILE_LC;
             }
             return;
         } else {
@@ -441,18 +453,17 @@ static void m4a_fill_batch(uint32_t start_s) {
     g_m4a.batch_start = start_s; g_m4a.batch_pos = 0; g_m4a.batch_len = 0;
     if (start_s >= g_m4a.stsz_count || g_m4a.stsc_count == 0) return;
 
-    /* Find chunk containing start_s by walking stsc */
     uint32_t s_base = 0, c_idx = 0, spc = 1;
-    uint32_t cur_fc = 1, cur_spc = 1;
+    uint32_t cur_spc = 1;
     uint8_t sc[12];
     fseek(g_fp, g_m4a.stsc_off, SEEK_SET);
-    if (fread(sc, 1, 12, g_fp) == 12) { cur_fc = rd_be32(sc); cur_spc = rd_be32(sc + 4); }
+    if (fread(sc, 1, 12, g_fp) == 12) { cur_spc = rd_be32(sc + 4); }
     uint32_t sc_i = 1, nxt_fc = 0xFFFFFFFFU;
     if (sc_i < g_m4a.stsc_count && fread(sc, 1, 12, g_fp) == 12) nxt_fc = rd_be32(sc);
 
     while (c_idx < g_m4a.stco_count) {
         while (c_idx + 1 >= nxt_fc) {
-            cur_fc = nxt_fc; cur_spc = rd_be32(sc + 4); sc_i++;
+            cur_spc = rd_be32(sc + 4); sc_i++;
             if (sc_i < g_m4a.stsc_count && fread(sc, 1, 12, g_fp) == 12) nxt_fc = rd_be32(sc);
             else nxt_fc = 0xFFFFFFFFU;
         }
@@ -499,7 +510,7 @@ static bool m4a_open(FILE *fp, size_t fsz) {
     AACFrameInfo fi; memset(&fi, 0, sizeof(fi));
     fi.nChans = (int)g_m4a.channels;
     fi.sampRateCore = (int)g_m4a.sample_rate;
-    fi.profile = (int)g_m4a.aac_profile;
+    fi.profile = AAC_PROFILE_LC;
     AACSetRawBlockParams(g_aac, 0, &fi);
     g_sample_hz = (int)g_m4a.sample_rate;
     g_channels = (int)g_m4a.channels;
@@ -894,11 +905,102 @@ static void activate_selection(void) {
     g_ui_dirty = true;
 }
 
+static void parse_index_file(const char *ppath) {
+    size_t sz = vmupro_get_file_size(ppath);
+    if (sz == (size_t)-1 || sz == 0) return;
+    if (sz > 32768) sz = 32768;
+    FILE *f = fopen(ppath, "rb");
+    if (!f) return;
+    char *buf = (char *)malloc(sz + 1);
+    if (buf) {
+        size_t n = fread(buf, 1, sz, f); buf[n] = '\0';
+        const char *p = buf; char norm[PATH_MAX_LEN];
+        while (*p && g_track_cnt < MAX_TRACKS) {
+            const char *nl = p;
+            while (*nl && *nl != '\n' && *nl != '\r') nl++;
+            size_t ll = (size_t)(nl - p);
+            if (ll > 0 && ll < PATH_MAX_LEN && detect_format(p, ll) != FMT_NONE) {
+                char tmp[PATH_MAX_LEN]; memcpy(tmp, p, ll); tmp[ll] = '\0';
+                normalize_path(tmp, norm, sizeof(norm));
+                bool dup = false;
+                for (int k = 0; k < g_track_cnt; k++) if (my_strcasecmp(g_tracks[k], norm) == 0) { dup = true; break; }
+                if (!dup) { memcpy(g_tracks[g_track_cnt], norm, strlen(norm) + 1); g_track_cnt++; }
+            }
+            p = *nl ? nl + 1 : nl;
+            while (*p == '\n' || *p == '\r') p++;
+        }
+        free(buf);
+    }
+    fclose(f);
+}
+
+static void load_playlist_from_index(void) {
+    if (!g_tracks) return;
+    g_track_cnt = 0; char ppath[128];
+    for (int pg = 1; pg <= 32 && g_track_cnt < MAX_TRACKS; pg++) {
+        if (pg == 1) vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files.txt", INDEX_DIR);
+        else vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files_%d.txt", INDEX_DIR, pg);
+        if (vmupro_get_file_size(ppath) == (size_t)-1) { if (pg == 1) continue; else break; }
+        parse_index_file(ppath);
+    }
+    if (g_track_cnt == 0) parse_index_file("/sdcard/wifi_files.txt");
+    if (g_track_cnt == 0) parse_index_file("/sdcard/mp3/playlist.txt");
+    reset_shuffle_bag();
+}
+
+static void sync_track_idx(const char *path) {
+    char norm[PATH_MAX_LEN]; normalize_path(path, norm, sizeof(norm));
+    g_track_idx = -1;
+    for (int i = 0; i < g_track_cnt; i++) {
+        if (my_strcasecmp(g_tracks[i], norm) == 0) { g_track_idx = i; g_shuf_played[i] = 1; return; }
+    }
+}
+
+static void sync_net_clock_once(void) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 400000 };
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in remote; memset(&remote, 0, sizeof(remote));
+    remote.sin_family = AF_INET; remote.sin_port = htons(80); remote.sin_addr.s_addr = htonl(0x01010101);
+    if (connect(sock, (struct sockaddr *)&remote, sizeof(remote)) == 0 &&
+        send(sock, "HEAD / HTTP/1.0\r\nHost: 1.1.1.1\r\n\r\n", 34, 0) > 0) {
+        char hdr[384]; ssize_t n = recv(sock, hdr, sizeof(hdr) - 1, 0);
+        if (n > 0) {
+            hdr[n] = '\0';
+            const char *d = my_strcasestr(hdr, "Date:");
+            if (d) {
+                for (int i = 0; d[i] && d[i+1] && d[i+2] && d[i+3] && d[i+4] && d[i+5] && d[i+6] && d[i+7] && d[i] != '\r' && d[i] != '\n'; i++) {
+                    if (d[i] >= '0' && d[i] <= '2' && d[i+1] >= '0' && d[i+1] <= '9' && d[i+2] == ':' &&
+                        d[i+3] >= '0' && d[i+3] <= '5' && d[i+4] >= '0' && d[i+4] <= '9' && d[i+5] == ':' &&
+                        d[i+6] >= '0' && d[i+6] <= '5' && d[i+7] >= '0' && d[i+7] <= '9') {
+                        g_net_day_sec = ((d[i]-'0')*10+(d[i+1]-'0'))*3600 + ((d[i+3]-'0')*10+(d[i+4]-'0'))*60 + ((d[i+6]-'0')*10+(d[i+7]-'0'));
+                        g_net_sync_us = vmupro_get_time_us(); g_has_net_clock = true; break;
+                    }
+                }
+            }
+        }
+    }
+    close(sock);
+}
+
+static void get_clock_str(char *out, size_t max_len) {
+    if (!g_has_net_clock) { vmupro_snprintf(out, max_len, "--:--"); return; }
+    uint32_t ms = (uint32_t)((vmupro_get_time_us() - g_net_sync_us) >> 10);
+    int32_t sec = g_net_day_sec + (int32_t)(ms / 977U) + (TZ_OFFSET_HOURS * 3600);
+    while (sec < 0) sec += 86400;
+    while (sec >= 86400) sec -= 86400;
+    int hh24 = (int)(sec / 3600), mm = (int)((sec % 3600) / 60), hh12 = hh24 % 12;
+    if (hh12 == 0) hh12 = 12;
+    vmupro_snprintf(out, max_len, "%d:%02d%s", hh12, mm, (hh24 >= 12) ? "PM" : "AM");
+}
+
 void app_main(void) {
     g_in_buf = (uint8_t *)malloc(IN_BUF_SIZE);
-    g_pcm_frame = (int16_t *)malloc(4096 * sizeof(int16_t));
-    g_mono_buf = (int16_t *)malloc(2048 * sizeof(int16_t));
-    g_resamp_buf = (int16_t *)malloc(4096 * sizeof(int16_t));
+    g_pcm_frame = (int16_t *)malloc(2304 * sizeof(int16_t));
+    g_mono_buf = (int16_t *)malloc(1152 * sizeof(int16_t));
+    g_resamp_buf = (int16_t *)malloc(2304 * sizeof(int16_t));
     g_tracks = (char (*)[PATH_MAX_LEN])malloc((size_t)MAX_TRACKS * PATH_MAX_LEN);
     if (!g_in_buf || !g_pcm_frame || !g_mono_buf || !g_resamp_buf || !g_tracks) return;
 
