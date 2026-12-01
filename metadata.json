@@ -1,7 +1,7 @@
 {
   "metadata_version": 1,
-  "app_name": "MP3 Player",
-  "app_author": "Your Name",
+  "app_name": "Audio Player",
+  "app_author": "Vibe Coded",
   "app_version": "1.0.0",
   "app_mode": 3,
   "app_environment": "native",
