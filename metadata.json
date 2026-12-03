@@ -1,11 +1,13 @@
 {
   "metadata_version": 1,
-  "app_name": "Audio Player",
-  "app_author": "Vibe Coded",
+  "app_name": "Shield Remote",
+  "app_author": "VMU Dev",
   "app_version": "1.0.0",
-  "app_mode": 3,
+  "app_entry_point": "app_main",
+  "app_mode": 2,
   "app_environment": "native",
   "icon_transparency": false,
-  "app_entry_point": "app_main",
-  "resources": []
+  "resources": [
+    "app.elf"
+  ]
 }
