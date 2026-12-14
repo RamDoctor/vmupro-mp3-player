@@ -150,6 +150,105 @@ typedef struct {
     resume_entry_t entries[RESUME_MAX];
 } resume_db_t;
 
+/* --- 5x7 ASCII Font Table (ASCII 32 to 126, 475 bytes total) --- */
+static const uint8_t FONT5X7[95][5] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00}, // 32 ' '
+    {0x00, 0x00, 0x5F, 0x00, 0x00}, // 33 '!'
+    {0x00, 0x07, 0x00, 0x07, 0x00}, // 34 '"'
+    {0x14, 0x7F, 0x14, 0x7F, 0x14}, // 35 '#'
+    {0x24, 0x2A, 0x7F, 0x2A, 0x12}, // 36 '$'
+    {0x23, 0x13, 0x08, 0x64, 0x62}, // 37 '%'
+    {0x36, 0x49, 0x55, 0x22, 0x50}, // 38 '&'
+    {0x00, 0x05, 0x03, 0x00, 0x00}, // 39 '\''
+    {0x00, 0x1C, 0x22, 0x41, 0x00}, // 40 '('
+    {0x00, 0x41, 0x22, 0x1C, 0x00}, // 41 ')'
+    {0x14, 0x08, 0x3E, 0x08, 0x14}, // 42 '*'
+    {0x08, 0x08, 0x3E, 0x08, 0x08}, // 43 '+'
+    {0x00, 0x50, 0x30, 0x00, 0x00}, // 44 ','
+    {0x08, 0x08, 0x08, 0x08, 0x08}, // 45 '-'
+    {0x00, 0x60, 0x60, 0x00, 0x00}, // 46 '.'
+    {0x20, 0x10, 0x08, 0x04, 0x02}, // 47 '/'
+    {0x3E, 0x51, 0x49, 0x45, 0x3E}, // 48 '0'
+    {0x00, 0x42, 0x7F, 0x40, 0x00}, // 49 '1'
+    {0x42, 0x61, 0x51, 0x49, 0x46}, // 50 '2'
+    {0x21, 0x41, 0x45, 0x4B, 0x31}, // 51 '3'
+    {0x18, 0x14, 0x12, 0x7F, 0x10}, // 52 '4'
+    {0x27, 0x45, 0x45, 0x45, 0x39}, // 53 '5'
+    {0x3C, 0x4A, 0x49, 0x49, 0x30}, // 54 '6'
+    {0x01, 0x71, 0x09, 0x05, 0x03}, // 55 '7'
+    {0x36, 0x49, 0x49, 0x49, 0x36}, // 56 '8'
+    {0x06, 0x49, 0x49, 0x29, 0x1E}, // 57 '9'
+    {0x00, 0x36, 0x36, 0x00, 0x00}, // 58 ':'
+    {0x00, 0x56, 0x36, 0x00, 0x00}, // 59 ';'
+    {0x00, 0x08, 0x14, 0x22, 0x41}, // 60 '<'
+    {0x14, 0x14, 0x14, 0x14, 0x14}, // 61 '='
+    {0x41, 0x22, 0x14, 0x08, 0x00}, // 62 '>'
+    {0x02, 0x01, 0x51, 0x09, 0x06}, // 63 '?'
+    {0x32, 0x49, 0x79, 0x41, 0x3E}, // 64 '@'
+    {0x7E, 0x11, 0x11, 0x11, 0x7E}, // 65 'A'
+    {0x7F, 0x49, 0x49, 0x49, 0x36}, // 66 'B'
+    {0x3E, 0x41, 0x41, 0x41, 0x22}, // 67 'C'
+    {0x7F, 0x41, 0x41, 0x22, 0x1C}, // 68 'D'
+    {0x7F, 0x49, 0x49, 0x49, 0x41}, // 69 'E'
+    {0x7F, 0x09, 0x09, 0x01, 0x01}, // 70 'F'
+    {0x3E, 0x41, 0x41, 0x51, 0x32}, // 71 'G'
+    {0x7F, 0x08, 0x08, 0x08, 0x7F}, // 72 'H'
+    {0x00, 0x41, 0x7F, 0x41, 0x00}, // 73 'I'
+    {0x20, 0x40, 0x41, 0x3F, 0x01}, // 74 'J'
+    {0x7F, 0x08, 0x14, 0x22, 0x41}, // 75 'K'
+    {0x7F, 0x40, 0x40, 0x40, 0x40}, // 76 'L'
+    {0x7F, 0x02, 0x04, 0x02, 0x7F}, // 77 'M'
+    {0x7F, 0x04, 0x08, 0x10, 0x7F}, // 78 'N'
+    {0x3E, 0x41, 0x41, 0x41, 0x3E}, // 79 'O'
+    {0x7F, 0x09, 0x09, 0x09, 0x06}, // 80 'P'
+    {0x3E, 0x41, 0x51, 0x21, 0x5E}, // 81 'Q'
+    {0x7F, 0x09, 0x19, 0x29, 0x46}, // 82 'R'
+    {0x46, 0x49, 0x49, 0x49, 0x31}, // 83 'S'
+    {0x01, 0x01, 0x7F, 0x01, 0x01}, // 84 'T'
+    {0x3F, 0x40, 0x40, 0x40, 0x3F}, // 85 'U'
+    {0x1F, 0x20, 0x40, 0x20, 0x1F}, // 86 'V'
+    {0x7F, 0x20, 0x18, 0x20, 0x7F}, // 87 'W'
+    {0x63, 0x14, 0x08, 0x14, 0x63}, // 88 'X'
+    {0x07, 0x08, 0x70, 0x08, 0x07}, // 89 'Y'
+    {0x61, 0x51, 0x49, 0x45, 0x43}, // 90 'Z'
+    {0x00, 0x7F, 0x41, 0x41, 0x00}, // 91 '['
+    {0x02, 0x04, 0x08, 0x10, 0x20}, // 92 '\'
+    {0x00, 0x41, 0x41, 0x7F, 0x00}, // 93 ']'
+    {0x04, 0x02, 0x01, 0x02, 0x04}, // 94 '^'
+    {0x40, 0x40, 0x40, 0x40, 0x40}, // 95 '_'
+    {0x00, 0x01, 0x02, 0x04, 0x00}, // 96 '`'
+    {0x20, 0x54, 0x54, 0x54, 0x78}, // 97 'a'
+    {0x7F, 0x48, 0x44, 0x44, 0x38}, // 98 'b'
+    {0x38, 0x44, 0x44, 0x44, 0x20}, // 99 'c'
+    {0x38, 0x44, 0x44, 0x48, 0x7F}, // 100 'd'
+    {0x38, 0x54, 0x54, 0x54, 0x18}, // 101 'e'
+    {0x08, 0x7E, 0x09, 0x01, 0x02}, // 102 'f'
+    {0x08, 0x14, 0x54, 0x54, 0x3C}, // 103 'g'
+    {0x7F, 0x08, 0x04, 0x04, 0x78}, // 104 'h'
+    {0x00, 0x44, 0x7D, 0x40, 0x00}, // 105 'i'
+    {0x20, 0x40, 0x44, 0x3D, 0x00}, // 106 'j'
+    {0x7F, 0x10, 0x28, 0x44, 0x00}, // 107 'k'
+    {0x00, 0x41, 0x7F, 0x40, 0x00}, // 108 'l'
+    {0x7C, 0x04, 0x18, 0x04, 0x78}, // 109 'm'
+    {0x7C, 0x08, 0x04, 0x04, 0x78}, // 110 'n'
+    {0x38, 0x44, 0x44, 0x44, 0x38}, // 111 'o'
+    {0x7C, 0x14, 0x14, 0x14, 0x08}, // 112 'p'
+    {0x08, 0x14, 0x14, 0x18, 0x7C}, // 113 'q'
+    {0x7C, 0x08, 0x04, 0x04, 0x08}, // 114 'r'
+    {0x48, 0x54, 0x54, 0x54, 0x20}, // 115 's'
+    {0x04, 0x3F, 0x44, 0x40, 0x20}, // 116 't'
+    {0x3C, 0x40, 0x40, 0x20, 0x7C}, // 117 'u'
+    {0x1C, 0x20, 0x40, 0x20, 0x1C}, // 118 'v'
+    {0x3C, 0x40, 0x30, 0x40, 0x3C}, // 119 'w'
+    {0x44, 0x28, 0x10, 0x28, 0x44}, // 120 'x'
+    {0x0C, 0x50, 0x50, 0x50, 0x3C}, // 121 'y'
+    {0x44, 0x64, 0x54, 0x4C, 0x44}, // 122 'z'
+    {0x00, 0x08, 0x36, 0x41, 0x00}, // 123 '{'
+    {0x00, 0x00, 0x7F, 0x00, 0x00}, // 124 '|'
+    {0x00, 0x41, 0x36, 0x08, 0x00}, // 125 '}'
+    {0x08, 0x08, 0x2A, 0x1C, 0x08}  // 126 '~'
+};
+
 /* --- Forward Declarations --- */
 static void sync_track_idx(const char *path);
 static void load_playlist_from_index(void);
@@ -270,6 +369,47 @@ static void reset_audio_clock(void) { g_audio_clock_start_us = vmupro_get_time_u
 static void reset_shuffle_bag(void) {
     memset(g_shuf_played, 0, sizeof(g_shuf_played));
     if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
+}
+
+/* --- 180° Inverted Text Engine --- */
+static void draw_text_flipped(const char *str, int x, int y, vmupro_color_t fg) {
+    if (!str) return;
+    int len = (int)strlen(str);
+    if (len == 0) return;
+
+    /* Characters are ordered right-to-left, and each glyph is rotated 180° */
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)str[i];
+        if (c < 32 || c > 126) c = ' ';
+        const uint8_t *glyph = FONT5X7[c - 32];
+        int char_x = x + (len - 1 - i) * 6;
+
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = glyph[col];
+            int px = char_x + (4 - col);
+            int r = 0;
+            while (r < 7) {
+                if (bits & (1 << r)) {
+                    int r_start = r;
+                    while (r < 7 && (bits & (1 << r))) r++;
+                    int r_end = r;
+                    int py_start = y + (6 - (r_end - 1));
+                    int py_end   = y + (6 - r_start) + 1;
+                    vmupro_draw_fill_rect(px, py_start, px + 1, py_end, fg);
+                } else {
+                    r++;
+                }
+            }
+        }
+    }
+}
+
+static void draw_ui_text(const char *str, int x, int y, vmupro_color_t fg, vmupro_color_t bg) {
+    if (!g_flipped) {
+        vmupro_draw_text(str, x, y, fg, bg);
+    } else {
+        draw_text_flipped(str, x, y, fg);
+    }
 }
 
 /* --- Resume State Persistence --- */
@@ -483,7 +623,7 @@ static void get_clock_str(char *out, size_t max_len) {
 static void show_status_now(const char *msg) {
     vmupro_display_clear(VMUPRO_COLOR_BLACK);
     vmupro_set_font(VMUPRO_FONT_SMALL);
-    vmupro_draw_text(msg, 12, 110, VMUPRO_COLOR_YELLOW, VMUPRO_COLOR_BLACK);
+    draw_ui_text(msg, 12, 110, VMUPRO_COLOR_YELLOW, VMUPRO_COLOR_BLACK);
     vmupro_push_double_buffer_frame();
 }
 
@@ -798,16 +938,16 @@ static void render_player(void) {
 
     if (!g_flipped) {
         /* --- NORMAL ORIENTATION (Upright) --- */
-        vmupro_draw_text(hdr, 8, 6, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
-        vmupro_draw_text(r_hdr, 234 - (int)strlen(r_hdr) * 7, 6, r_col, VMUPRO_COLOR_BLACK);
+        draw_ui_text(hdr, 8, 6, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
+        draw_ui_text(r_hdr, 234 - (int)strlen(r_hdr) * 7, 6, r_col, VMUPRO_COLOR_BLACK);
 
         vmupro_draw_fill_rect(6, 26, 234, 72, VMUPRO_COLOR_NAVY);
         draw_box_outline(6, 26, 234, 72, VMUPRO_COLOR_BLUE);
-        vmupro_draw_text(line1, 12, 34, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-        if (nlen > 28) vmupro_draw_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        draw_ui_text(line1, 12, 34, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        if (nlen > 28) draw_ui_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
 
-        vmupro_draw_text(info_str, 10, 84, st_col, VMUPRO_COLOR_BLACK);
-        if (fmt_str[0]) vmupro_draw_text(fmt_str, 134, 84, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+        draw_ui_text(info_str, 10, 84, st_col, VMUPRO_COLOR_BLACK);
+        if (fmt_str[0]) draw_ui_text(fmt_str, 134, 84, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
 
         draw_box_outline(10, 104, 230, 114, VMUPRO_COLOR_GREY);
         if (fill_w > 0) vmupro_draw_fill_rect(11, 105, 11 + fill_w, 113, VMUPRO_COLOR_VMUGREEN);
@@ -827,14 +967,13 @@ static void render_player(void) {
             vmupro_draw_fill_rect(x1, y1, x2, y2, bg);
             draw_box_outline(x1, y1, x2, y2, sel ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY);
             int lx = x1 + (54 - (int)strlen(lbl) * 7) / 2;
-            vmupro_draw_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg, bg);
+            draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg, bg);
         }
-        vmupro_draw_text("A:OK B:Files Mode+B:Play", 10, 220, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+        draw_ui_text("A:OK B:Files Mode+B:Play", 10, 220, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
     } else {
         /* --- FLIPPED ORIENTATION (Upside-Down Handheld Mode) ---
-           Buttons move to top of physical screen (under thumbs), 
-           track info moves to bottom, columns reverse to match inverted D-pad */
-        vmupro_draw_text("A:OK B:Files Mode+B:Play", 10, 14, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+           All text is rendered 180° rotated so it is right-side up to your eyes! */
+        draw_ui_text("A:OK B:Files Mode+B:Play", 10, 14, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
 
         for (int i = 0; i < 8; i++) {
             int col = i % 4, row = i / 4;
@@ -853,8 +992,8 @@ static void render_player(void) {
             else if (sel) bg = VMUPRO_COLOR_BLUE;
             vmupro_draw_fill_rect(x1, y1, x2, y2, bg);
             draw_box_outline(x1, y1, x2, y2, sel ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY);
-            int lx = x1 + (54 - (int)strlen(lbl) * 7) / 2;
-            vmupro_draw_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg, bg);
+            int lx = x1 + (54 - (int)strlen(lbl) * 6) / 2;
+            draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 13, fg, bg);
         }
 
         /* Flipped Progress Bar (fills right-to-left so it looks left-to-right when inverted) */
@@ -862,18 +1001,18 @@ static void render_player(void) {
         if (fill_w > 0) vmupro_draw_fill_rect(229 - fill_w, 127, 229, 135, VMUPRO_COLOR_VMUGREEN);
 
         /* Flipped Info Line */
-        if (fmt_str[0]) vmupro_draw_text(fmt_str, 10, 148, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
-        vmupro_draw_text(info_str, 230 - (int)strlen(info_str) * 7, 148, st_col, VMUPRO_COLOR_BLACK);
+        if (fmt_str[0]) draw_ui_text(fmt_str, 10, 148, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+        draw_ui_text(info_str, 230 - (int)strlen(info_str) * 6, 148, st_col, VMUPRO_COLOR_BLACK);
 
         /* Flipped Track Box */
         vmupro_draw_fill_rect(6, 168, 234, 214, VMUPRO_COLOR_NAVY);
         draw_box_outline(6, 168, 234, 214, VMUPRO_COLOR_BLUE);
-        vmupro_draw_text(line1, 12, 176, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-        if (nlen > 28) vmupro_draw_text(line2, 12, 194, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        draw_ui_text(line1, 12, 176, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        if (nlen > 28) draw_ui_text(line2, 12, 194, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
 
         /* Flipped Status Bar */
-        vmupro_draw_text(r_hdr, 8, 226, r_col, VMUPRO_COLOR_BLACK);
-        vmupro_draw_text(hdr, 234 - (int)strlen(hdr) * 7, 226, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
+        draw_ui_text(r_hdr, 8, 226, r_col, VMUPRO_COLOR_BLACK);
+        draw_ui_text(hdr, 234 - (int)strlen(hdr) * 6, 226, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
     }
 
     vmupro_push_double_buffer_frame();
