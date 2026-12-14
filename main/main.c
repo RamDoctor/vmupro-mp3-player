@@ -371,22 +371,25 @@ static void reset_shuffle_bag(void) {
     if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
 }
 
-/* --- 180° Inverted Text Engine --- */
+/* --- Optimized 180° Inverted Text Engine (Bounds-Checked) --- */
 static void draw_text_flipped(const char *str, int x, int y, vmupro_color_t fg) {
     if (!str) return;
     int len = (int)strlen(str);
-    if (len == 0) return;
+    if (len <= 0) return;
 
-    /* Characters are ordered right-to-left, and each glyph is rotated 180° */
     for (int i = 0; i < len; i++) {
         unsigned char c = (unsigned char)str[i];
         if (c < 32 || c > 126) c = ' ';
         const uint8_t *glyph = FONT5X7[c - 32];
         int char_x = x + (len - 1 - i) * 6;
+        if (char_x < 0 || char_x > 234) continue;
 
         for (int col = 0; col < 5; col++) {
             uint8_t bits = glyph[col];
+            if (!bits) continue;
             int px = char_x + (4 - col);
+            if (px < 0 || px >= 240) continue;
+
             int r = 0;
             while (r < 7) {
                 if (bits & (1 << r)) {
@@ -395,7 +398,11 @@ static void draw_text_flipped(const char *str, int x, int y, vmupro_color_t fg) 
                     int r_end = r;
                     int py_start = y + (6 - (r_end - 1));
                     int py_end   = y + (6 - r_start) + 1;
-                    vmupro_draw_fill_rect(px, py_start, px + 1, py_end, fg);
+                    if (py_start < 0) py_start = 0;
+                    if (py_end > 240) py_end = 240;
+                    if (py_start < py_end) {
+                        vmupro_draw_fill_rect(px, py_start, px + 1, py_end, fg);
+                    }
                 } else {
                     r++;
                 }
@@ -909,7 +916,7 @@ static void render_player(void) {
         if (g_fmt == FMT_MP3) {
             uint32_t avg = (g_frame_cnt > 0) ? (uint32_t)__udivdi3(g_bitrate_sum, g_frame_cnt) : (uint32_t)g_bitrate;
             if (avg == 0) avg = 128;
-            long cur = g_file_pos - (g_in_len - g_in_pos); if (cur < g_audio_start) cur = g_audio_start;
+            long cur = g_file_pos - (long)(g_in_len - g_in_pos); if (cur < g_audio_start) cur = g_audio_start;
             long rem_b = ((long)g_file_size > cur) ? ((long)g_file_size - cur) : 0;
             rem_sec = (uint32_t)(rem_b / (long)(avg * 125U));
             uint32_t span = (uint32_t)(g_file_size - (size_t)g_audio_start), pos = (uint32_t)(cur - g_audio_start);
@@ -937,17 +944,17 @@ static void render_player(void) {
     const char *p1[8] = { "Vol-", "Vol+", "Loop", "<Main", "Shuf", "Resum", "Foldr", "Exit" };
 
     if (!g_flipped) {
-        /* --- NORMAL ORIENTATION (Upright) --- */
-        draw_ui_text(hdr, 8, 6, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
-        draw_ui_text(r_hdr, 234 - (int)strlen(r_hdr) * 7, 6, r_col, VMUPRO_COLOR_BLACK);
+        /* ================= NORMAL ORIENTATION (Upright) ================= */
+        vmupro_draw_text(hdr, 8, 6, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text(r_hdr, 234 - (int)strlen(r_hdr) * 7, 6, r_col, VMUPRO_COLOR_BLACK);
 
         vmupro_draw_fill_rect(6, 26, 234, 72, VMUPRO_COLOR_NAVY);
         draw_box_outline(6, 26, 234, 72, VMUPRO_COLOR_BLUE);
-        draw_ui_text(line1, 12, 34, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-        if (nlen > 28) draw_ui_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        vmupro_draw_text(line1, 12, 34, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        if (nlen > 28) vmupro_draw_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
 
-        draw_ui_text(info_str, 10, 84, st_col, VMUPRO_COLOR_BLACK);
-        if (fmt_str[0]) draw_ui_text(fmt_str, 134, 84, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text(info_str, 10, 84, st_col, VMUPRO_COLOR_BLACK);
+        if (fmt_str[0]) vmupro_draw_text(fmt_str, 134, 84, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
 
         draw_box_outline(10, 104, 230, 114, VMUPRO_COLOR_GREY);
         if (fill_w > 0) vmupro_draw_fill_rect(11, 105, 11 + fill_w, 113, VMUPRO_COLOR_VMUGREEN);
@@ -967,14 +974,35 @@ static void render_player(void) {
             vmupro_draw_fill_rect(x1, y1, x2, y2, bg);
             draw_box_outline(x1, y1, x2, y2, sel ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY);
             int lx = x1 + (54 - (int)strlen(lbl) * 7) / 2;
-            draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg, bg);
+            vmupro_draw_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg, bg);
         }
-        draw_ui_text("A:OK B:Files Mode+B:Play", 10, 220, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
-    } else {
-        /* --- FLIPPED ORIENTATION (Upside-Down Handheld Mode) ---
-           All text is rendered 180° rotated so it is right-side up to your eyes! */
-        draw_ui_text("A:OK B:Files Mode+B:Play", 10, 14, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text("A:OK B:Files Mode+B:Play", 10, 220, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
 
+    } else {
+        /* ================= FLIPPED ORIENTATION (Upside-Down) =================
+           Draw order runs top-to-bottom relative to your eyes so vital headers 
+           and title boxes are drawn FIRST and never dropped by command limits! */
+
+        /* 1. STATUS BAR (Top in your hands) */
+        draw_ui_text(hdr, 234 - (int)strlen(hdr) * 6, 226, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
+        draw_ui_text(r_hdr, 8, 226, r_col, VMUPRO_COLOR_BLACK);
+
+        /* 2. TRACK BOX (With Bright Blue outline, matching Image 1) */
+        vmupro_draw_fill_rect(6, 168, 234, 214, VMUPRO_COLOR_BLUE);
+        vmupro_draw_fill_rect(7, 169, 233, 213, VMUPRO_COLOR_NAVY);
+        draw_ui_text(line1, 14, 196, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        if (nlen > 28) draw_ui_text(line2, 14, 180, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+
+        /* 3. INFO LINE */
+        draw_ui_text(info_str, 230 - (int)strlen(info_str) * 6, 148, st_col, VMUPRO_COLOR_BLACK);
+        if (fmt_str[0]) draw_ui_text(fmt_str, 10, 148, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+
+        /* 4. PROGRESS BAR (Fills Left-to-Right in your hands) */
+        vmupro_draw_fill_rect(10, 126, 230, 136, VMUPRO_COLOR_GREY);
+        vmupro_draw_fill_rect(11, 127, 229, 135, VMUPRO_COLOR_BLACK);
+        if (fill_w > 0) vmupro_draw_fill_rect(229 - fill_w, 127, 229, 135, VMUPRO_COLOR_VMUGREEN);
+
+        /* 5. BUTTON GRID (Fast 2-rect borders keep total calls < 170) */
         for (int i = 0; i < 8; i++) {
             int col = i % 4, row = i / 4;
             int fc = 3 - col; /* Reverse column: left is left in hands */
@@ -990,29 +1018,15 @@ static void render_player(void) {
             else if (g_page == 1 && i == P1_RESUME) { bg = g_resume ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_resume) fg = VMUPRO_COLOR_BLACK; }
             else if (g_page == 1 && i == P1_FOLDER) { bg = g_folder_loop ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_folder_loop) fg = VMUPRO_COLOR_BLACK; }
             else if (sel) bg = VMUPRO_COLOR_BLUE;
-            vmupro_draw_fill_rect(x1, y1, x2, y2, bg);
-            draw_box_outline(x1, y1, x2, y2, sel ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY);
+
+            vmupro_draw_fill_rect(x1, y1, x2, y2, sel ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY);
+            vmupro_draw_fill_rect(x1 + 1, y1 + 1, x2 - 1, y2 - 1, bg);
             int lx = x1 + (54 - (int)strlen(lbl) * 6) / 2;
             draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 13, fg, bg);
         }
 
-        /* Flipped Progress Bar (fills right-to-left so it looks left-to-right when inverted) */
-        draw_box_outline(10, 126, 230, 136, VMUPRO_COLOR_GREY);
-        if (fill_w > 0) vmupro_draw_fill_rect(229 - fill_w, 127, 229, 135, VMUPRO_COLOR_VMUGREEN);
-
-        /* Flipped Info Line */
-        if (fmt_str[0]) draw_ui_text(fmt_str, 10, 148, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
-        draw_ui_text(info_str, 230 - (int)strlen(info_str) * 6, 148, st_col, VMUPRO_COLOR_BLACK);
-
-        /* Flipped Track Box */
-        vmupro_draw_fill_rect(6, 168, 234, 214, VMUPRO_COLOR_NAVY);
-        draw_box_outline(6, 168, 234, 214, VMUPRO_COLOR_BLUE);
-        draw_ui_text(line1, 12, 176, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-        if (nlen > 28) draw_ui_text(line2, 12, 194, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-
-        /* Flipped Status Bar */
-        draw_ui_text(r_hdr, 8, 226, r_col, VMUPRO_COLOR_BLACK);
-        draw_ui_text(hdr, 234 - (int)strlen(hdr) * 6, 226, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
+        /* 6. HELP TEXT (Bottom edge) */
+        draw_ui_text("A:OK B:Files Mode+B:Play", 10, 14, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
     }
 
     vmupro_push_double_buffer_frame();
@@ -1056,150 +1070,4 @@ static void activate_selection(void) {
 }
 
 static void parse_index_file(const char *ppath) {
-    size_t sz = vmupro_get_file_size(ppath);
-    if (sz == (size_t)-1 || sz == 0) return;
-    if (sz > 32768) sz = 32768;
-    FILE *f = fopen(ppath, "rb");
-    if (!f) return;
-    char *buf = (char *)malloc(sz + 1);
-    if (buf) {
-        size_t n = fread(buf, 1, sz, f); buf[n] = '\0';
-        const char *p = buf; char norm[PATH_MAX_LEN];
-        while (*p && g_track_cnt < MAX_TRACKS) {
-            const char *nl = p;
-            while (*nl && *nl != '\n' && *nl != '\r') nl++;
-            size_t ll = (size_t)(nl - p);
-            if (ll > 0 && ll < PATH_MAX_LEN && detect_format(p, ll) != FMT_NONE) {
-                char tmp[PATH_MAX_LEN]; memcpy(tmp, p, ll); tmp[ll] = '\0';
-                normalize_path(tmp, norm, sizeof(norm));
-                bool dup = false;
-                for (int k = 0; k < g_track_cnt; k++) if (my_strcasecmp(g_tracks[k], norm) == 0) { dup = true; break; }
-                if (!dup) { memcpy(g_tracks[g_track_cnt], norm, strlen(norm) + 1); g_track_cnt++; }
-            }
-            p = *nl ? nl + 1 : nl;
-            while (*p == '\n' || *p == '\r') p++;
-        }
-        free(buf);
-    }
-    fclose(f);
-}
-
-static void load_playlist_from_index(void) {
-    if (!g_tracks) return;
-    g_track_cnt = 0; char ppath[128];
-    for (int pg = 1; pg <= 32 && g_track_cnt < MAX_TRACKS; pg++) {
-        if (pg == 1) vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files.txt", INDEX_DIR);
-        else vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files_%d.txt", INDEX_DIR, pg);
-        if (vmupro_get_file_size(ppath) == (size_t)-1) { if (pg == 1) continue; else break; }
-        parse_index_file(ppath);
-    }
-    if (g_track_cnt == 0) parse_index_file("/sdcard/wifi_files.txt");
-    if (g_track_cnt == 0) parse_index_file("/sdcard/mp3/playlist.txt");
-    reset_shuffle_bag();
-}
-
-static void sync_track_idx(const char *path) {
-    char norm[PATH_MAX_LEN]; normalize_path(path, norm, sizeof(norm));
-    g_track_idx = -1;
-    for (int i = 0; i < g_track_cnt; i++) {
-        if (my_strcasecmp(g_tracks[i], norm) == 0) { g_track_idx = i; g_shuf_played[i] = 1; return; }
-    }
-}
-
-void app_main(void) {
-    g_in_buf = (uint8_t *)malloc(IN_BUF_SIZE);
-    g_pcm_frame = (int16_t *)malloc(2304 * sizeof(int16_t));
-    g_mono_buf = (int16_t *)malloc(1152 * sizeof(int16_t));
-    g_resamp_buf = (int16_t *)malloc(2304 * sizeof(int16_t));
-    g_tracks = (char (*)[PATH_MAX_LEN])malloc((size_t)MAX_TRACKS * PATH_MAX_LEN);
-    if (!g_in_buf || !g_pcm_frame || !g_mono_buf || !g_resamp_buf || !g_tracks) return;
-
-    sync_net_clock_once();
-    load_playlist_from_index();
-    load_resume_state();
-    vmupro_audio_start_listen_mode();
-    vmupro_start_double_buffer_renderer();
-
-    bool resumed_on_boot = false;
-    if (g_resume && g_resume_db.count > 0 && g_resume_db.entries[0].path[0]) {
-        if (vmupro_file_exists(g_resume_db.entries[0].path)) {
-            if (open_track(g_resume_db.entries[0].path)) {
-                g_paused = true;
-                resumed_on_boot = true;
-            }
-        }
-    }
-    if (!resumed_on_boot) {
-        char initial_pick[PATH_MAX_LEN];
-        if (browse_for_audio(initial_pick)) open_track(initial_pick);
-    }
-
-    while (g_running) {
-        vmupro_btn_read();
-        if (vmupro_btn_pressed(Btn_Power)) {
-            toggle_sleep();
-        } else {
-            bool mode_held = vmupro_btn_held(Btn_Mode);
-            if (vmupro_btn_pressed(Btn_Mode)) {
-                uint64_t now = vmupro_get_time_us();
-                if (g_last_mode_us != 0 && ((now - g_last_mode_us) >> 10) <= 600 && !g_mode_combo_used) {
-                    g_last_mode_us = 0; step_track(1);
-                } else { g_last_mode_us = now; g_mode_combo_used = false; }
-            }
-            if (mode_held) {
-                int up_btn   = g_flipped ? DPad_Down : DPad_Up;
-                int down_btn = g_flipped ? DPad_Up   : DPad_Down;
-                if (vmupro_btn_pressed(up_btn))   { change_volume(10); g_mode_combo_used = true; g_last_mode_us = 0; }
-                if (vmupro_btn_pressed(down_btn)) { change_volume(-10); g_mode_combo_used = true; g_last_mode_us = 0; }
-                if (vmupro_btn_pressed(Btn_B))     { toggle_play_pause(); g_mode_combo_used = true; g_last_mode_us = 0; }
-            } else if (!g_sleeping) {
-                int left_btn  = g_flipped ? DPad_Right : DPad_Left;
-                int right_btn = g_flipped ? DPad_Left  : DPad_Right;
-                int up_btn    = g_flipped ? DPad_Down  : DPad_Up;
-                int down_btn  = g_flipped ? DPad_Up    : DPad_Down;
-
-                if (vmupro_btn_pressed(left_btn))  move_sel(-1, 0);
-                if (vmupro_btn_pressed(right_btn)) move_sel(1, 0);
-                if (vmupro_btn_pressed(up_btn))    move_sel(0, -1);
-                if (vmupro_btn_pressed(down_btn))  move_sel(0, 1);
-                if (vmupro_btn_pressed(Btn_A))      activate_selection();
-                if (vmupro_btn_pressed(Btn_B)) { char pk[PATH_MAX_LEN]; if (browse_for_audio(pk)) open_track(pk); }
-            }
-        }
-
-        pump_audio();
-
-        if (g_resume && g_playing && !g_paused && g_fp && !g_eof_reached) {
-            uint64_t now_r = vmupro_get_time_us();
-            if (((now_r - g_last_resume_save_us) >> 10) >= 30000) {
-                uint32_t filled = 0, total = 0;
-                vmupro_get_ringbuffer_fill_state(&filled, &total);
-                if (total == 0 || filled >= (total >> 1)) {
-                    update_cur_resume_pos();
-                    save_resume_state();
-                }
-            }
-        }
-
-        if (g_sleeping) {
-            uint64_t now = vmupro_get_time_us();
-            if (((now - g_last_sleep_chk_us) >> 10) >= 250) {
-                if (vmupro_get_global_brightness() != 0) vmupro_set_global_brightness(0);
-                g_last_sleep_chk_us = now;
-            }
-        } else {
-            uint64_t now = vmupro_get_time_us();
-            if (g_ui_dirty || ((now - g_last_ui_us) >> 10) >= 83) render_player();
-        }
-        vmupro_sleep_ms(8);
-    }
-
-    if (g_resume && g_fp && g_cur_path[0] && !g_eof_reached) update_cur_resume_pos();
-    save_resume_state();
-    close_track();
-    if (g_sleeping) vmupro_set_global_brightness(g_saved_bright);
-    vmupro_stop_double_buffer_renderer();
-    vmupro_audio_exit_listen_mode();
-    free(g_in_buf); free(g_pcm_frame); free(g_mono_buf); free(g_resamp_buf); free(g_tracks);
-}
-/* END OF MAIN.C */
+    size_t sz = vmupro_get_file_size
