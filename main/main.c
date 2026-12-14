@@ -127,7 +127,7 @@ int strncmp(const char *a, const char *b, size_t n) {
 enum { FMT_NONE = 0, FMT_MP3, FMT_FLAC, FMT_WAV };
 enum {
     P0_REW = 0, P0_PLAY, P0_FWD, P0_SUB,
-    P0_PREV,    P0_NONE, P0_NEXT, P0_EXIT,
+    P0_PREV,    P0_FLIP, P0_NEXT, P0_EXIT,
     P1_VOLDN = 0, P1_VOLUP, P1_LOOP,   P1_MAIN,
     P1_SHUFFLE,   P1_RESUME, P1_FOLDER, P1_EXIT
 };
@@ -159,6 +159,7 @@ static void reset_audio_clock(void);
 static void reset_shuffle_bag(void);
 static bool open_track(const char *path);
 static void close_track(void);
+static void flip_screen_180(void);
 
 static mp3dec_t *g_dec = NULL;
 static drflac *g_flac = NULL;
@@ -180,7 +181,7 @@ static int g_in_len = 0, g_in_pos = 0;
 static uint64_t g_total_pcm_frames = 0, g_cur_pcm_frame = 0;
 
 static bool g_playing = false, g_paused = false, g_loop = false, g_folder_loop = false, g_shuffle = false;
-static bool g_resume = false, g_eof_reached = false;
+static bool g_resume = false, g_eof_reached = false, g_flipped = false;
 static bool g_running = true, g_sleeping = false, g_ui_dirty = true, g_mode_combo_used = false;
 static int g_page = 0, g_sel = P0_PLAY, g_vol_pct = 100;
 static uint8_t g_saved_bright = 80;
@@ -270,6 +271,18 @@ static void reset_audio_clock(void) { g_audio_clock_start_us = vmupro_get_time_u
 static void reset_shuffle_bag(void) {
     memset(g_shuf_played, 0, sizeof(g_shuf_played));
     if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
+}
+
+static void flip_screen_180(void) {
+    uint16_t *fb = (uint16_t *)vmupro_get_back_fb();
+    if (!fb) return;
+    uint16_t *start = fb;
+    uint16_t *end = fb + (240 * 240 - 1);
+    while (start < end) {
+        uint16_t tmp = *start;
+        *start++ = *end;
+        *end-- = tmp;
+    }
 }
 
 /* --- Resume State Persistence --- */
@@ -484,6 +497,7 @@ static void show_status_now(const char *msg) {
     vmupro_display_clear(VMUPRO_COLOR_BLACK);
     vmupro_set_font(VMUPRO_FONT_SMALL);
     vmupro_draw_text(msg, 12, 110, VMUPRO_COLOR_YELLOW, VMUPRO_COLOR_BLACK);
+    if (g_flipped) flip_screen_180();
     vmupro_push_double_buffer_frame();
 }
 
@@ -801,7 +815,7 @@ static void render_player(void) {
     if (fill_w > 218) fill_w = 218;
     if (fill_w > 0) vmupro_draw_fill_rect(11, 105, 11 + fill_w, 113, VMUPRO_COLOR_VMUGREEN);
 
-    const char *p0[8] = { "<<10s", (g_playing && !g_paused) ? "Pause" : "Play", "10s>>", "Sub >", "|<Prv", "", "Nxt>|", "Exit" };
+    const char *p0[8] = { "<<10s", (g_playing && !g_paused) ? "Pause" : "Play", "10s>>", "Sub >", "|<Prv", "Flip", "Nxt>|", "Exit" };
     const char *p1[8] = { "Vol-", "Vol+", "Loop", "<Main", "Shuf", "Resum", "Foldr", "Exit" };
     for (int i = 0; i < 8; i++) {
         int col = i % 4, row = i / 4, x1 = 6 + col * 58, y1 = 128 + row * 40, x2 = x1 + 54, y2 = y1 + 34;
@@ -809,7 +823,8 @@ static void render_player(void) {
         if (!lbl[0]) continue;
         bool sel = (i == g_sel);
         vmupro_color_t bg = VMUPRO_COLOR_NAVY, fg = VMUPRO_COLOR_WHITE;
-        if (g_page == 1 && i == P1_LOOP) { bg = g_loop ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_loop) fg = VMUPRO_COLOR_BLACK; }
+        if (g_page == 0 && i == P0_FLIP) { bg = g_flipped ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_flipped) fg = VMUPRO_COLOR_BLACK; }
+        else if (g_page == 1 && i == P1_LOOP) { bg = g_loop ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_loop) fg = VMUPRO_COLOR_BLACK; }
         else if (g_page == 1 && i == P1_SHUFFLE) { bg = g_shuffle ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_shuffle) fg = VMUPRO_COLOR_BLACK; }
         else if (g_page == 1 && i == P1_RESUME) { bg = g_resume ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_resume) fg = VMUPRO_COLOR_BLACK; }
         else if (g_page == 1 && i == P1_FOLDER) { bg = g_folder_loop ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_folder_loop) fg = VMUPRO_COLOR_BLACK; }
@@ -821,6 +836,9 @@ static void render_player(void) {
     }
 
     vmupro_draw_text("A:OK B:Files Mode+B:Play", 10, 220, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+
+    if (g_flipped) flip_screen_180();
+
     vmupro_push_double_buffer_frame();
     g_ui_dirty = false;
     g_last_ui_us = now_us;
@@ -828,14 +846,8 @@ static void render_player(void) {
 
 static void move_sel(int dcol, int drow) {
     int col = g_sel % 4, row = g_sel / 4;
-    if (dcol != 0) {
-        col = (col + dcol + 4) % 4;
-        if (g_page == 0 && row == 1 && col == 1) col = (col + dcol + 4) % 4;
-    }
-    if (drow != 0) {
-        row = (row + 1) % 2;
-        if (g_page == 0 && row == 1 && col == 1) col = 0;
-    }
+    if (dcol != 0) col = (col + dcol + 4) % 4;
+    if (drow != 0) row = (row + 1) % 2;
     g_sel = row * 4 + col;
     g_ui_dirty = true;
 }
@@ -847,6 +859,7 @@ static void activate_selection(void) {
         else if (g_sel == P0_FWD) seek_seconds(10);
         else if (g_sel == P0_SUB) { g_page = 1; g_sel = P1_MAIN; }
         else if (g_sel == P0_PREV) step_track(-1);
+        else if (g_sel == P0_FLIP) { g_flipped = !g_flipped; }
         else if (g_sel == P0_NEXT) step_track(1);
         else if (g_sel == P0_EXIT) g_running = false;
     } else {
@@ -935,7 +948,7 @@ void app_main(void) {
     if (g_resume && g_resume_db.count > 0 && g_resume_db.entries[0].path[0]) {
         if (vmupro_file_exists(g_resume_db.entries[0].path)) {
             if (open_track(g_resume_db.entries[0].path)) {
-                g_paused = true; /* Remove this line if you prefer immediate auto-play on boot */
+                g_paused = true;
                 resumed_on_boot = true;
             }
         }
@@ -958,14 +971,21 @@ void app_main(void) {
                 } else { g_last_mode_us = now; g_mode_combo_used = false; }
             }
             if (mode_held) {
-                if (vmupro_btn_pressed(DPad_Up))   { change_volume(10); g_mode_combo_used = true; g_last_mode_us = 0; }
-                if (vmupro_btn_pressed(DPad_Down)) { change_volume(-10); g_mode_combo_used = true; g_last_mode_us = 0; }
+                int up_btn   = g_flipped ? DPad_Down : DPad_Up;
+                int down_btn = g_flipped ? DPad_Up   : DPad_Down;
+                if (vmupro_btn_pressed(up_btn))   { change_volume(10); g_mode_combo_used = true; g_last_mode_us = 0; }
+                if (vmupro_btn_pressed(down_btn)) { change_volume(-10); g_mode_combo_used = true; g_last_mode_us = 0; }
                 if (vmupro_btn_pressed(Btn_B))     { toggle_play_pause(); g_mode_combo_used = true; g_last_mode_us = 0; }
             } else if (!g_sleeping) {
-                if (vmupro_btn_pressed(DPad_Left))  move_sel(-1, 0);
-                if (vmupro_btn_pressed(DPad_Right)) move_sel(1, 0);
-                if (vmupro_btn_pressed(DPad_Up))    move_sel(0, -1);
-                if (vmupro_btn_pressed(DPad_Down))  move_sel(0, 1);
+                int left_btn  = g_flipped ? DPad_Right : DPad_Left;
+                int right_btn = g_flipped ? DPad_Left  : DPad_Right;
+                int up_btn    = g_flipped ? DPad_Down  : DPad_Up;
+                int down_btn  = g_flipped ? DPad_Up    : DPad_Down;
+
+                if (vmupro_btn_pressed(left_btn))  move_sel(-1, 0);
+                if (vmupro_btn_pressed(right_btn)) move_sel(1, 0);
+                if (vmupro_btn_pressed(up_btn))    move_sel(0, -1);
+                if (vmupro_btn_pressed(down_btn))  move_sel(0, 1);
                 if (vmupro_btn_pressed(Btn_A))      activate_selection();
                 if (vmupro_btn_pressed(Btn_B)) { char pk[PATH_MAX_LEN]; if (browse_for_audio(pk)) open_track(pk); }
             }
