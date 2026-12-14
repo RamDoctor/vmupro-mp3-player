@@ -182,6 +182,8 @@ static uint32_t g_frame_cnt = 0, g_samples_fed = 0, g_phase = 0, g_rng = 0x12345
 static int16_t g_prev_sample = 0;
 static uint64_t g_last_ui_us = 0, g_last_mode_us = 0, g_audio_clock_start_us = 0, g_vol_show_until_us = 0, g_last_sleep_chk_us = 0;
 static uint64_t g_last_resume_save_us = 0;
+static uint64_t g_bot_pending_us = 0, g_mode_bot_wait_us = 0, g_mode_bot_hold_us = 0;
+static int g_mode_bot_dir = 0;
 static bool g_has_net_clock = false;
 static int32_t g_net_day_sec = 0;
 static uint64_t g_net_sync_us = 0;
@@ -656,6 +658,7 @@ static void get_clock_str(char *out, size_t max_len) {
 }
 
 static void show_status_now(const char *msg) {
+    if (g_sleeping) return;
     vmupro_display_clear(VMUPRO_COLOR_BLACK);
     vmupro_set_font(VMUPRO_FONT_SMALL);
     draw_ui_text(msg, 12, 110, VMUPRO_COLOR_YELLOW, VMUPRO_COLOR_BLACK);
@@ -1182,16 +1185,17 @@ void app_main(void) {
     }
 
     while (g_running) {
+        uint64_t now = vmupro_get_time_us();
         vmupro_btn_read();
         if (vmupro_btn_pressed(Btn_Power)) {
             toggle_sleep();
         } else {
             bool mode_held = vmupro_btn_held(Btn_Mode);
             if (vmupro_btn_pressed(Btn_Mode)) {
-                uint64_t now = vmupro_get_time_us();
                 if (g_last_mode_us != 0 && ((now - g_last_mode_us) >> 10) <= 600 && !g_mode_combo_used) {
                     g_last_mode_us = 0; step_track(1);
                 } else { g_last_mode_us = now; g_mode_combo_used = false; }
+                g_bot_pending_us = 0;
             }
             if (mode_held) {
                 int up_btn   = g_flipped ? DPad_Down : DPad_Up;
@@ -1199,18 +1203,68 @@ void app_main(void) {
                 if (vmupro_btn_pressed(up_btn))   { change_volume(10); g_mode_combo_used = true; g_last_mode_us = 0; }
                 if (vmupro_btn_pressed(down_btn)) { change_volume(-10); g_mode_combo_used = true; g_last_mode_us = 0; }
                 if (vmupro_btn_pressed(Btn_B))     { toggle_play_pause(); g_mode_combo_used = true; g_last_mode_us = 0; }
-            } else if (!g_sleeping) {
-                int left_btn  = g_flipped ? DPad_Right : DPad_Left;
-                int right_btn = g_flipped ? DPad_Left  : DPad_Right;
-                int up_btn    = g_flipped ? DPad_Down  : DPad_Up;
-                int down_btn  = g_flipped ? DPad_Up    : DPad_Down;
 
-                if (vmupro_btn_pressed(left_btn))  move_sel(-1, 0);
-                if (vmupro_btn_pressed(right_btn)) move_sel(1, 0);
-                if (vmupro_btn_pressed(up_btn))    move_sel(0, -1);
-                if (vmupro_btn_pressed(down_btn))  move_sel(0, 1);
-                if (vmupro_btn_pressed(Btn_A))      activate_selection();
-                if (vmupro_btn_pressed(Btn_B)) { char pk[PATH_MAX_LEN]; if (browse_for_audio(pk)) open_track(pk); }
+                if (vmupro_btn_pressed(Btn_Bottom)) {
+                    g_mode_combo_used = true;
+                    g_last_mode_us = 0;
+                    if (g_mode_bot_wait_us != 0 && ((now - g_mode_bot_wait_us) >> 10) <= 350) {
+                        g_mode_bot_wait_us = 0;
+                        change_volume(-10);
+                        g_mode_bot_dir = -1;
+                        g_mode_bot_hold_us = now + 300000ULL;
+                    } else {
+                        g_mode_bot_wait_us = now;
+                        g_mode_bot_hold_us = now;
+                        g_mode_bot_dir = 0;
+                    }
+                }
+                if (vmupro_btn_held(Btn_Bottom)) {
+                    if (g_mode_bot_dir == 0 && g_mode_bot_wait_us != 0 && ((now - g_mode_bot_wait_us) >> 10) >= 280) {
+                        g_mode_bot_wait_us = 0;
+                        g_mode_bot_dir = 1;
+                        change_volume(2);
+                        g_mode_bot_hold_us = now;
+                    } else if (g_mode_bot_dir != 0 && now >= g_mode_bot_hold_us && ((now - g_mode_bot_hold_us) >> 10) >= 120) {
+                        change_volume(g_mode_bot_dir * 2);
+                        g_mode_bot_hold_us = now;
+                    }
+                } else {
+                    g_mode_bot_dir = 0;
+                    if (g_mode_bot_wait_us != 0 && ((now - g_mode_bot_wait_us) >> 10) > 350) {
+                        g_mode_bot_wait_us = 0;
+                        change_volume(5);
+                    }
+                }
+            } else {
+                g_mode_bot_dir = 0;
+                g_mode_bot_wait_us = 0;
+
+                if (vmupro_btn_pressed(Btn_Bottom)) {
+                    if (g_bot_pending_us != 0 && ((now - g_bot_pending_us) >> 10) <= 350) {
+                        g_bot_pending_us = 0;
+                        step_track(1);
+                    } else {
+                        g_bot_pending_us = now;
+                    }
+                }
+                if (g_bot_pending_us != 0 && ((now - g_bot_pending_us) >> 10) > 350) {
+                    g_bot_pending_us = 0;
+                    toggle_play_pause();
+                }
+
+                if (!g_sleeping) {
+                    int left_btn  = g_flipped ? DPad_Right : DPad_Left;
+                    int right_btn = g_flipped ? DPad_Left  : DPad_Right;
+                    int up_btn    = g_flipped ? DPad_Down  : DPad_Up;
+                    int down_btn  = g_flipped ? DPad_Up    : DPad_Down;
+
+                    if (vmupro_btn_pressed(left_btn))  move_sel(-1, 0);
+                    if (vmupro_btn_pressed(right_btn)) move_sel(1, 0);
+                    if (vmupro_btn_pressed(up_btn))    move_sel(0, -1);
+                    if (vmupro_btn_pressed(down_btn))  move_sel(0, 1);
+                    if (vmupro_btn_pressed(Btn_A))      activate_selection();
+                    if (vmupro_btn_pressed(Btn_B)) { char pk[PATH_MAX_LEN]; if (browse_for_audio(pk)) open_track(pk); }
+                }
             }
         }
 
@@ -1229,13 +1283,11 @@ void app_main(void) {
         }
 
         if (g_sleeping) {
-            uint64_t now = vmupro_get_time_us();
             if (((now - g_last_sleep_chk_us) >> 10) >= 250) {
                 if (vmupro_get_global_brightness() != 0) vmupro_set_global_brightness(0);
                 g_last_sleep_chk_us = now;
             }
         } else {
-            uint64_t now = vmupro_get_time_us();
             if (g_ui_dirty || ((now - g_last_ui_us) >> 10) >= 83) render_player();
         }
         vmupro_sleep_ms(8);
