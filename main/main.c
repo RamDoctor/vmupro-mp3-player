@@ -183,7 +183,7 @@ static int16_t g_prev_sample = 0;
 static uint64_t g_last_ui_us = 0, g_last_mode_us = 0, g_audio_clock_start_us = 0, g_vol_show_until_us = 0, g_last_sleep_chk_us = 0;
 static uint64_t g_last_resume_save_us = 0;
 static uint64_t g_bot_pending_us = 0, g_mode_bot_wait_us = 0, g_mode_bot_hold_us = 0;
-static int g_mode_bot_dir = 0;
+static int g_bot_clicks = 0, g_mode_bot_dir = 0;
 static bool g_has_net_clock = false;
 static int32_t g_net_day_sec = 0;
 static uint64_t g_net_sync_us = 0;
@@ -1188,6 +1188,8 @@ void app_main(void) {
         uint64_t now = vmupro_get_time_us();
         vmupro_btn_read();
         if (vmupro_btn_pressed(Btn_Power)) {
+            g_bot_clicks = 0;
+            g_bot_pending_us = 0;
             toggle_sleep();
         } else {
             bool mode_held = vmupro_btn_held(Btn_Mode);
@@ -1195,6 +1197,7 @@ void app_main(void) {
                 if (g_last_mode_us != 0 && ((now - g_last_mode_us) >> 10) <= 600 && !g_mode_combo_used) {
                     g_last_mode_us = 0; step_track(1);
                 } else { g_last_mode_us = now; g_mode_combo_used = false; }
+                g_bot_clicks = 0;
                 g_bot_pending_us = 0;
             }
             if (mode_held) {
@@ -1240,16 +1243,25 @@ void app_main(void) {
                 g_mode_bot_wait_us = 0;
 
                 if (vmupro_btn_pressed(Btn_Bottom)) {
-                    if (g_bot_pending_us != 0 && ((now - g_bot_pending_us) >> 10) <= 350) {
-                        g_bot_pending_us = 0;
-                        step_track(1);
-                    } else {
+                    if (g_bot_clicks == 0 || ((now - g_bot_pending_us) >> 10) > 350) {
+                        g_bot_clicks = 1;
                         g_bot_pending_us = now;
+                    } else {
+                        g_bot_clicks++;
+                        g_bot_pending_us = now;
+                        if (g_bot_clicks >= 3) {
+                            g_bot_clicks = 0;
+                            g_bot_pending_us = 0;
+                            step_track(-1);
+                        }
                     }
                 }
-                if (g_bot_pending_us != 0 && ((now - g_bot_pending_us) >> 10) > 350) {
+                if (g_bot_clicks > 0 && ((now - g_bot_pending_us) >> 10) > 350) {
+                    int clicks = g_bot_clicks;
+                    g_bot_clicks = 0;
                     g_bot_pending_us = 0;
-                    toggle_play_pause();
+                    if (clicks == 1) toggle_play_pause();
+                    else if (clicks == 2) step_track(1);
                 }
 
                 if (!g_sleeping) {
