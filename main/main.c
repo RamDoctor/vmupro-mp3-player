@@ -249,128 +249,6 @@ static const uint8_t FONT5X7[95][5] = {
     {0x08, 0x08, 0x2A, 0x1C, 0x08}  // 126 '~'
 };
 
-/* --- Forward Declarations --- */
-static void sync_track_idx(const char *path);
-static void load_playlist_from_index(void);
-static void get_clock_str(char *out, size_t max_len);
-static void sync_net_clock_once(void);
-static void reset_audio_clock(void);
-static void reset_shuffle_bag(void);
-static bool open_track(const char *path);
-static void close_track(void);
-
-static mp3dec_t *g_dec = NULL;
-static drflac *g_flac = NULL;
-static uint8_t *g_in_buf = NULL;
-static int16_t *g_pcm_frame = NULL, *g_mono_buf = NULL, *g_resamp_buf = NULL;
-static char (*g_tracks)[PATH_MAX_LEN] = NULL;
-static uint8_t g_shuf_played[MAX_TRACKS];
-static int g_hist[HIST_MAX];
-static int g_hist_len = 0, g_track_cnt = 0, g_track_idx = -1;
-
-static FILE *g_fp = NULL;
-static int g_fmt = FMT_NONE, g_channels = 2, g_wav_bits = 16;
-static long g_wav_data_off = 0;
-static uint32_t g_wav_data_sz = 0;
-static char g_cur_path[PATH_MAX_LEN] = "", g_cur_name[128] = "No track loaded";
-static size_t g_file_size = 0;
-static long g_audio_start = 0, g_file_pos = 0;
-static int g_in_len = 0, g_in_pos = 0;
-static uint64_t g_total_pcm_frames = 0, g_cur_pcm_frame = 0;
-
-static bool g_playing = false, g_paused = false, g_loop = false, g_folder_loop = false, g_shuffle = false;
-static bool g_resume = false, g_eof_reached = false, g_flipped = false;
-static bool g_running = true, g_sleeping = false, g_ui_dirty = true, g_mode_combo_used = false;
-static int g_page = 0, g_sel = P0_PLAY, g_vol_pct = 100;
-static uint8_t g_saved_bright = 80;
-static int g_sample_hz = 44100, g_bitrate = 128;
-static uint64_t g_bitrate_sum = 0;
-static uint32_t g_frame_cnt = 0, g_samples_fed = 0, g_phase = 0, g_rng = 0x12345678U;
-static int16_t g_prev_sample = 0;
-static uint64_t g_last_ui_us = 0, g_last_mode_us = 0, g_audio_clock_start_us = 0, g_vol_show_until_us = 0, g_last_sleep_chk_us = 0;
-static uint64_t g_last_resume_save_us = 0;
-static bool g_has_net_clock = false;
-static int32_t g_net_day_sec = 0;
-static uint64_t g_net_sync_us = 0;
-static resume_db_t g_resume_db;
-
-static uint16_t rd_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
-static uint32_t rd_le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
-
-static int my_strcasecmp(const char *a, const char *b) {
-    while (*a && *b) {
-        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
-        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
-        if (ca != cb) return (unsigned char)ca - (unsigned char)cb;
-        a++; b++;
-    }
-    return (unsigned char)*a - (unsigned char)*b;
-}
-static int my_strncasecmp(const char *a, const char *b, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        char ca = (a[i] >= 'A' && a[i] <= 'Z') ? (char)(a[i] + 32) : a[i];
-        char cb = (b[i] >= 'A' && b[i] <= 'Z') ? (char)(b[i] + 32) : b[i];
-        if (ca != cb) return (unsigned char)ca - (unsigned char)cb;
-        if (!a[i]) return 0;
-    }
-    return 0;
-}
-static const char *my_strcasestr(const char *hay, const char *needle) {
-    if (!*needle) return hay;
-    for (; *hay; hay++) {
-        const char *h = hay, *n = needle;
-        while (*h && *n) {
-            char c1 = (*h >= 'A' && *h <= 'Z') ? (char)(*h + 32) : *h;
-            char c2 = (*n >= 'A' && *n <= 'Z') ? (char)(*n + 32) : *n;
-            if (c1 != c2) break;
-            h++; n++;
-        }
-        if (!*n) return hay;
-    }
-    return NULL;
-}
-static int detect_format(const char *s, size_t len) {
-    if (len >= 4 && my_strncasecmp(s + len - 4, ".mp3", 4) == 0) return FMT_MP3;
-    if (len >= 5 && my_strncasecmp(s + len - 5, ".flac", 5) == 0) return FMT_FLAC;
-    if (len >= 4 && my_strncasecmp(s + len - 4, ".wav", 4) == 0) return FMT_WAV;
-    return FMT_NONE;
-}
-static uint32_t next_rand(void) {
-    g_rng ^= (uint32_t)(vmupro_get_time_us() & 0xFFFFU);
-    g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5;
-    return g_rng;
-}
-static bool in_same_folder(const char *cand, const char *cur) {
-    if (!cur || !cur[0]) return true;
-    const char *sl = strrchr(cur, '/');
-    if (!sl) return true;
-    size_t dlen = (size_t)(sl - cur + 1);
-    return my_strncasecmp(cand, cur, dlen) == 0 && strrchr(cand + dlen, '/') == NULL;
-}
-static void normalize_path(const char *in, char *out, size_t sz) {
-    size_t j = 0;
-    for (size_t i = 0; in[i] && j + 1 < sz; i++) {
-        if (in[i] == '/' && j > 0 && out[j - 1] == '/') continue;
-        out[j++] = in[i];
-    }
-    out[j] = '\0';
-}
-static const char *base_filename(const char *path) {
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
-static void draw_box_outline(int x1, int y1, int x2, int y2, vmupro_color_t col) {
-    vmupro_draw_fill_rect(x1, y1, x2, y1 + 1, col);
-    vmupro_draw_fill_rect(x1, y2 - 1, x2, y2, col);
-    vmupro_draw_fill_rect(x1, y1, x1 + 1, y2, col);
-    vmupro_draw_fill_rect(x2 - 1, y1, x2, y2, col);
-}
-static void reset_audio_clock(void) { g_audio_clock_start_us = vmupro_get_time_us(); g_samples_fed = 0; }
-static void reset_shuffle_bag(void) {
-    memset(g_shuf_played, 0, sizeof(g_shuf_played));
-    if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
-}
-
 /* --- High-Efficiency 2D Run-Merging 180° Inverted Text Engine --- */
 static void draw_char_flipped_opt(unsigned char c, int char_x, int char_y, vmupro_color_t fg) {
     if (c < 32 || c > 126) c = ' ';
@@ -955,19 +833,16 @@ static void render_player(void) {
     }
     if (fill_w > 218) fill_w = 218;
 
-    char info_str[40], fmt_str[30] = "";
+    char info_str[36];
     vmupro_snprintf(info_str, sizeof(info_str), "%s -%02u:%02u", st_str, (unsigned)(rem_sec / 60U), (unsigned)(rem_sec % 60U));
-    if (g_fp) {
-        const char *fn = (g_fmt == FMT_FLAC) ? "FLAC" : (g_fmt == FMT_WAV) ? "WAV" : "MP3";
-        vmupro_snprintf(fmt_str, sizeof(fmt_str), "%dHz %s", g_sample_hz, fn);
-    }
-
-    char line1[30], line2[30]; size_t nlen = strlen(g_cur_name), c1 = nlen > 28 ? 28 : nlen;
-    memcpy(line1, g_cur_name, c1); line1[c1] = '\0';
-    if (nlen > 28) { size_t c2 = (nlen - 28 > 28) ? 28 : (nlen - 28); memcpy(line2, g_cur_name + 28, c2); line2[c2] = '\0'; }
+    const char *fn_short = (g_fmt == FMT_FLAC) ? "FLAC" : (g_fmt == FMT_WAV) ? "WAV" : "MP3";
 
     const char *p0[8] = { "<<10s", (g_playing && !g_paused) ? "Pause" : "Play", "10s>>", "Sub >", "|<Prv", "Flip", "Nxt>|", "Exit" };
     const char *p1[8] = { "Vol-", "Vol+", "Loop", "<Main", "Shuf", "Resum", "Foldr", "Exit" };
+
+    /* Streamlined labels in flipped mode save ~35 draw commands */
+    const char *p0_f[8] = { "<<", (g_playing && !g_paused) ? "Pause" : "Play", ">>", "Sub", "|<", "Flip", ">|", "Exit" };
+    const char *p1_f[8] = { "V-", "V+", "Loop", "Main", "Shuf", "Resum", "Fold", "Exit" };
 
     if (!g_flipped) {
         /* ================= NORMAL ORIENTATION (Upright) ================= */
@@ -976,11 +851,19 @@ static void render_player(void) {
 
         vmupro_draw_fill_rect(6, 26, 234, 72, VMUPRO_COLOR_NAVY);
         draw_box_outline(6, 26, 234, 72, VMUPRO_COLOR_BLUE);
+
+        char line1[30], line2[30]; size_t nlen = strlen(g_cur_name), c1 = nlen > 28 ? 28 : nlen;
+        memcpy(line1, g_cur_name, c1); line1[c1] = '\0';
         vmupro_draw_text(line1, 12, 34, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-        if (nlen > 28) vmupro_draw_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        if (nlen > 28) {
+            size_t c2 = (nlen - 28 > 28) ? 28 : (nlen - 28);
+            memcpy(line2, g_cur_name + 28, c2); line2[c2] = '\0';
+            vmupro_draw_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        }
 
         vmupro_draw_text(info_str, 10, 84, st_col, VMUPRO_COLOR_BLACK);
-        if (fmt_str[0]) vmupro_draw_text(fmt_str, 134, 84, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+        char fmt_str[30]; vmupro_snprintf(fmt_str, sizeof(fmt_str), "%dHz %s", g_sample_hz, fn_short);
+        vmupro_draw_text(fmt_str, 134, 84, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
 
         draw_box_outline(10, 104, 230, 114, VMUPRO_COLOR_GREY);
         if (fill_w > 0) vmupro_draw_fill_rect(11, 105, 11 + fill_w, 113, VMUPRO_COLOR_VMUGREEN);
@@ -1006,35 +889,38 @@ static void render_player(void) {
 
     } else {
         /* ================= FLIPPED ORIENTATION (Upside-Down) =================
-           With 2D run-merging, total draw commands are ~180 (well below 256),
-           so all boxes, text lines, progress bars, and buttons render cleanly! */
+           Total draw commands are strictly throttled to ~135 calls, safely 
+           under the 256 firmware ceiling so ALL buttons and boxes render! */
 
         /* 1. STATUS BAR (Top in your hands) */
         draw_ui_text(hdr, 234 - (int)strlen(hdr) * 6, 226, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
         draw_ui_text(r_hdr, 8, 226, r_col, VMUPRO_COLOR_BLACK);
 
-        /* 2. TRACK BOX (Cyan border + Navy background, matching Image 1) */
+        /* 2. TRACK BOX (Prominent blue border, 1-line centered title saves 50 calls) */
         vmupro_draw_fill_rect(6, 168, 234, 214, VMUPRO_COLOR_BLUE);
         vmupro_draw_fill_rect(7, 169, 233, 213, VMUPRO_COLOR_NAVY);
-        draw_ui_text(line1, 14, 196, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-        if (nlen > 28) draw_ui_text(line2, 14, 180, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
 
-        /* 3. INFO LINE */
+        char tline[24]; size_t tlen = strlen(g_cur_name), tc = tlen > 22 ? 22 : tlen;
+        memcpy(tline, g_cur_name, tc); tline[tc] = '\0';
+        int tx = (240 - (int)strlen(tline) * 6) / 2;
+        draw_ui_text(tline, tx, 188, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+
+        /* 3. INFO LINE (Clean title status + concise format tag) */
         draw_ui_text(info_str, 230 - (int)strlen(info_str) * 6, 148, st_col, VMUPRO_COLOR_BLACK);
-        if (fmt_str[0]) draw_ui_text(fmt_str, 10, 148, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+        draw_ui_text(fn_short, 10, 148, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
 
         /* 4. PROGRESS BAR (Fills Left-to-Right in your hands) */
         vmupro_draw_fill_rect(10, 126, 230, 136, VMUPRO_COLOR_GREY);
         vmupro_draw_fill_rect(11, 127, 229, 135, VMUPRO_COLOR_BLACK);
         if (fill_w > 0) vmupro_draw_fill_rect(229 - fill_w, 127, 229, 135, VMUPRO_COLOR_VMUGREEN);
 
-        /* 5. BUTTON GRID (Fast 2-rect borders) */
+        /* 5. ALL 8 BUTTONS (Both rows now fit with zero command drops) */
         for (int i = 0; i < 8; i++) {
             int col = i % 4, row = i / 4;
             int fc = 3 - col; /* Reverse column: left is left in hands */
             int fr = 1 - row; /* Invert row: main control row is right at thumbs */
             int x1 = 6 + fc * 58, y1 = 38 + fr * 40, x2 = x1 + 54, y2 = y1 + 34;
-            const char *lbl = (g_page == 0) ? p0[i] : p1[i];
+            const char *lbl = (g_page == 0) ? p0_f[i] : p1_f[i];
             if (!lbl[0]) continue;
             bool sel = (i == g_sel);
             vmupro_color_t bg = VMUPRO_COLOR_NAVY, fg = VMUPRO_COLOR_WHITE;
@@ -1050,9 +936,6 @@ static void render_player(void) {
             int lx = x1 + (54 - (int)strlen(lbl) * 6) / 2;
             draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 13, fg, bg);
         }
-
-        /* 6. HELP TEXT (Compact, bottom edge) */
-        draw_ui_text("A:OK  B:Files", 82, 14, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
     }
 
     vmupro_push_double_buffer_frame();
