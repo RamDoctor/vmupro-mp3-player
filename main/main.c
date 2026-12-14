@@ -159,7 +159,7 @@ static void reset_audio_clock(void);
 static void reset_shuffle_bag(void);
 static bool open_track(const char *path);
 static void close_track(void);
-static void flip_screen_180(void);
+static bool flip_screen_180(void);
 
 static mp3dec_t *g_dec = NULL;
 static drflac *g_flac = NULL;
@@ -273,11 +273,11 @@ static void reset_shuffle_bag(void) {
     if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
 }
 
-static void flip_screen_180(void) {
+static bool flip_screen_180(void) {
     uint8_t *raw = vmupro_get_back_fb();
     if (!raw) raw = vmupro_get_back_buffer();
     if (!raw) raw = vmupro_get_front_fb();
-    if (!raw) return;
+    if (!raw) return false;
 
     volatile uint16_t *start = (volatile uint16_t *)raw;
     volatile uint16_t *end = start + (240 * 240 - 1);
@@ -288,6 +288,7 @@ static void flip_screen_180(void) {
         start++;
         end--;
     }
+    return true;
 }
 
 /* --- Resume State Persistence --- */
@@ -784,10 +785,24 @@ static void render_player(void) {
 
     vmupro_draw_fill_rect(6, 26, 234, 72, VMUPRO_COLOR_NAVY);
     draw_box_outline(6, 26, 234, 72, VMUPRO_COLOR_BLUE);
-    char line1[30], line2[30]; size_t nlen = strlen(g_cur_name), c1 = nlen > 28 ? 28 : nlen;
-    memcpy(line1, g_cur_name, c1); line1[c1] = '\0';
-    vmupro_draw_text(line1, 12, 34, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-    if (nlen > 28) { size_t c2 = (nlen - 28 > 28) ? 28 : (nlen - 28); memcpy(line2, g_cur_name + 28, c2); line2[c2] = '\0'; vmupro_draw_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY); }
+
+    if (g_flipped) {
+        /* PROMINENT DIAGNOSTIC: Test framebuffer pointer values directly */
+        char dbg1[36], dbg2[36];
+        uint8_t *fb = vmupro_get_back_fb();
+        uint8_t *bb = vmupro_get_back_buffer();
+        uint8_t *ff = vmupro_get_front_fb();
+        vmupro_snprintf(dbg1, sizeof(dbg1), "FB:%p", fb);
+        vmupro_snprintf(dbg2, sizeof(dbg2), "BB:%p FF:%p", bb, ff);
+        vmupro_draw_fill_rect(8, 28, 232, 70, VMUPRO_COLOR_WHITE);
+        vmupro_draw_text(dbg1, 14, 34, VMUPRO_COLOR_RED, VMUPRO_COLOR_WHITE);
+        vmupro_draw_text(dbg2, 14, 52, VMUPRO_COLOR_RED, VMUPRO_COLOR_WHITE);
+    } else {
+        char line1[30], line2[30]; size_t nlen = strlen(g_cur_name), c1 = nlen > 28 ? 28 : nlen;
+        memcpy(line1, g_cur_name, c1); line1[c1] = '\0';
+        vmupro_draw_text(line1, 12, 34, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        if (nlen > 28) { size_t c2 = (nlen - 28 > 28) ? 28 : (nlen - 28); memcpy(line2, g_cur_name + 28, c2); line2[c2] = '\0'; vmupro_draw_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY); }
+    }
 
     const char *st_str = !g_fp ? "NO TRACK" : (g_paused ? "PAUSED" : (g_playing ? "PLAYING" : "STOPPED"));
     vmupro_color_t st_col = g_playing && !g_paused ? VMUPRO_COLOR_VMUGREEN : (g_paused ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY);
@@ -843,15 +858,7 @@ static void render_player(void) {
     vmupro_draw_text("A:OK B:Files Mode+B:Play", 10, 220, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
 
     if (g_flipped) {
-        uint8_t *chk = vmupro_get_back_fb();
-        if (!chk) chk = vmupro_get_back_buffer();
-        if (!chk) chk = vmupro_get_front_fb();
-
-        if (chk != NULL) {
-            flip_screen_180();
-        } else {
-            vmupro_draw_text("ERR: FB PTR NULL", 10, 8, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
-        }
+        flip_screen_180();
     }
 
     vmupro_push_double_buffer_frame();
