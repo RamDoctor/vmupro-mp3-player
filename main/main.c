@@ -208,7 +208,7 @@ static int my_strcasecmp(const char *a, const char *b) {
     }
     return (unsigned char)*a - (unsigned char)*b;
 }
-static int my_strncasecmp(const char *a, const char *b, size_n n) {
+static int my_strncasecmp(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; i++) {
         char ca = (a[i] >= 'A' && a[i] <= 'Z') ? (char)(a[i] + 32) : a[i];
         char cb = (b[i] >= 'A' && b[i] <= 'Z') ? (char)(b[i] + 32) : b[i];
