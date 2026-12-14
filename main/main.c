@@ -1,3 +1,5 @@
+/* --- START OF FILE main.c --- */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,6 +112,10 @@ int strncmp(const char *a, const char *b, size_t n) {
 
 #define MP3_ROOT "/sdcard/mp3"
 #define INDEX_DIR "/sdcard/apps/WiFi Transfer"
+#define RESUME_DIR "/sdcard/apps/AudioPlayer"
+#define RESUME_FILE "/sdcard/apps/AudioPlayer/resume.dat"
+#define RESUME_MAGIC 0x52534D31U
+#define RESUME_MAX 16
 #define MAX_TRACKS 200
 #define PATH_MAX_LEN 160
 #define HIST_MAX 32
@@ -123,8 +129,26 @@ enum {
     P0_REW = 0, P0_PLAY, P0_FWD, P0_SUB,
     P0_PREV,    P0_NONE, P0_NEXT, P0_EXIT,
     P1_VOLDN = 0, P1_VOLUP, P1_LOOP,   P1_MAIN,
-    P1_SHUFFLE,   P1_NONE,  P1_FOLDER, P1_EXIT
+    P1_SHUFFLE,   P1_RESUME, P1_FOLDER, P1_EXIT
 };
+
+typedef struct {
+    char     path[PATH_MAX_LEN];
+    uint64_t pos;
+    uint16_t bitrate;
+    uint8_t  fmt;
+    uint8_t  pad;
+    uint32_t pad2;
+} resume_entry_t;
+
+typedef struct {
+    uint32_t magic;
+    uint8_t  version;
+    uint8_t  enabled;
+    uint8_t  count;
+    uint8_t  pad;
+    resume_entry_t entries[RESUME_MAX];
+} resume_db_t;
 
 /* --- Forward Declarations --- */
 static void sync_track_idx(const char *path);
@@ -156,6 +180,7 @@ static int g_in_len = 0, g_in_pos = 0;
 static uint64_t g_total_pcm_frames = 0, g_cur_pcm_frame = 0;
 
 static bool g_playing = false, g_paused = false, g_loop = false, g_folder_loop = false, g_shuffle = false;
+static bool g_resume = false, g_eof_reached = false;
 static bool g_running = true, g_sleeping = false, g_ui_dirty = true, g_mode_combo_used = false;
 static int g_page = 0, g_sel = P0_PLAY, g_vol_pct = 100;
 static uint8_t g_saved_bright = 80;
@@ -164,9 +189,11 @@ static uint64_t g_bitrate_sum = 0;
 static uint32_t g_frame_cnt = 0, g_samples_fed = 0, g_phase = 0, g_rng = 0x12345678U;
 static int16_t g_prev_sample = 0;
 static uint64_t g_last_ui_us = 0, g_last_mode_us = 0, g_audio_clock_start_us = 0, g_vol_show_until_us = 0, g_last_sleep_chk_us = 0;
+static uint64_t g_last_resume_save_us = 0;
 static bool g_has_net_clock = false;
 static int32_t g_net_day_sec = 0;
 static uint64_t g_net_sync_us = 0;
+static resume_db_t g_resume_db;
 
 static uint16_t rd_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
 static uint32_t rd_le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
@@ -243,6 +270,123 @@ static void reset_audio_clock(void) { g_audio_clock_start_us = vmupro_get_time_u
 static void reset_shuffle_bag(void) {
     memset(g_shuf_played, 0, sizeof(g_shuf_played));
     if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
+}
+
+/* --- Resume State Persistence --- */
+static void load_resume_state(void) {
+    memset(&g_resume_db, 0, sizeof(g_resume_db));
+    g_resume_db.magic = RESUME_MAGIC;
+    g_resume_db.version = 1;
+    FILE *f = fopen(RESUME_FILE, "rb");
+    if (!f) { g_resume = false; return; }
+    static resume_db_t tmp_db;
+    size_t rd = fread(&tmp_db, 1, sizeof(tmp_db), f);
+    fclose(f);
+    if (rd == sizeof(tmp_db) && tmp_db.magic == RESUME_MAGIC && tmp_db.version == 1 && tmp_db.count <= RESUME_MAX) {
+        memcpy(&g_resume_db, &tmp_db, sizeof(g_resume_db));
+        g_resume = (g_resume_db.enabled != 0);
+    } else {
+        g_resume = false;
+    }
+}
+
+static void save_resume_state(void) {
+    if (!vmupro_folder_exists(RESUME_DIR)) vmupro_create_folder(RESUME_DIR);
+    g_resume_db.magic = RESUME_MAGIC;
+    g_resume_db.version = 1;
+    g_resume_db.enabled = g_resume ? 1 : 0;
+    FILE *f = fopen(RESUME_FILE, "wb");
+    if (f) {
+        fwrite(&g_resume_db, 1, sizeof(g_resume_db), f);
+        fclose(f);
+    }
+    g_last_resume_save_us = vmupro_get_time_us();
+}
+
+static int find_resume_idx(const char *path) {
+    for (int i = 0; i < (int)g_resume_db.count; i++) {
+        if (my_strcasecmp(g_resume_db.entries[i].path, path) == 0) return i;
+    }
+    return -1;
+}
+
+static void promote_resume_idx(int idx) {
+    if (idx <= 0 || idx >= (int)g_resume_db.count) return;
+    static resume_entry_t tmp;
+    tmp = g_resume_db.entries[idx];
+    for (int i = idx; i > 0; i--) g_resume_db.entries[i] = g_resume_db.entries[i - 1];
+    g_resume_db.entries[0] = tmp;
+}
+
+static void upsert_resume_entry(const char *path, uint64_t pos, uint16_t bitrate, uint8_t fmt) {
+    if (!path || !path[0]) return;
+    int idx = find_resume_idx(path);
+    if (idx < 0) {
+        int lim = ((int)g_resume_db.count < RESUME_MAX) ? (int)g_resume_db.count : (RESUME_MAX - 1);
+        for (int i = lim; i > 0; i--) g_resume_db.entries[i] = g_resume_db.entries[i - 1];
+        if ((int)g_resume_db.count < RESUME_MAX) g_resume_db.count++;
+        memset(&g_resume_db.entries[0], 0, sizeof(g_resume_db.entries[0]));
+        strncpy(g_resume_db.entries[0].path, path, PATH_MAX_LEN - 1);
+        g_resume_db.entries[0].path[PATH_MAX_LEN - 1] = '\0';
+        g_resume_db.entries[0].pos = pos;
+        g_resume_db.entries[0].bitrate = bitrate;
+        g_resume_db.entries[0].fmt = fmt;
+    } else {
+        g_resume_db.entries[idx].pos = pos;
+        if (bitrate > 0) g_resume_db.entries[idx].bitrate = bitrate;
+        g_resume_db.entries[idx].fmt = fmt;
+        promote_resume_idx(idx);
+    }
+}
+
+static void update_cur_resume_pos(void) {
+    if (!g_fp || !g_cur_path[0]) return;
+    uint64_t pos = 0;
+    uint16_t br = 0;
+    if (g_fmt == FMT_MP3) {
+        long cur = g_file_pos - (long)(g_in_len - g_in_pos);
+        if (cur < g_audio_start) cur = g_audio_start;
+        pos = (uint64_t)cur;
+        uint32_t avg = (g_frame_cnt > 0) ? (uint32_t)__udivdi3(g_bitrate_sum, g_frame_cnt) : (uint32_t)g_bitrate;
+        br = (uint16_t)(avg > 0 ? avg : 128);
+    } else {
+        pos = g_cur_pcm_frame;
+    }
+    upsert_resume_entry(g_cur_path, pos, br, (uint8_t)g_fmt);
+}
+
+static void clear_cur_resume_pos(void) {
+    if (!g_cur_path[0]) return;
+    int idx = find_resume_idx(g_cur_path);
+    if (idx >= 0) g_resume_db.entries[idx].pos = 0;
+}
+
+static void apply_resume_pos(const char *norm) {
+    if (!g_resume) return;
+    int idx = find_resume_idx(norm);
+    if (idx < 0) return;
+    if (g_resume_db.entries[idx].fmt != (uint8_t)g_fmt || g_resume_db.entries[idx].pos == 0) return;
+    if (g_fmt == FMT_MP3 && g_dec) {
+        long target = (long)g_resume_db.entries[idx].pos;
+        if (target < g_audio_start) target = g_audio_start;
+        long max_off = (long)g_file_size - 2048L;
+        if (max_off < g_audio_start) max_off = g_audio_start;
+        if (target > max_off) target = max_off;
+        fseek(g_fp, target, SEEK_SET);
+        g_file_pos = target;
+        g_in_len = 0;
+        g_in_pos = 0;
+        if (g_resume_db.entries[idx].bitrate > 0) g_bitrate = (int)g_resume_db.entries[idx].bitrate;
+    } else if (g_fmt == FMT_FLAC && g_flac) {
+        uint64_t tgt = g_resume_db.entries[idx].pos;
+        if (g_total_pcm_frames > 0 && tgt >= g_total_pcm_frames) tgt = g_total_pcm_frames - 1;
+        if (drflac_seek_to_pcm_frame(g_flac, (drflac_uint64)tgt)) g_cur_pcm_frame = tgt;
+    } else if (g_fmt == FMT_WAV) {
+        uint64_t tgt = g_resume_db.entries[idx].pos;
+        if (g_total_pcm_frames > 0 && tgt >= g_total_pcm_frames) tgt = g_total_pcm_frames - 1;
+        long boff = g_wav_data_off + (long)tgt * (long)(g_channels * (g_wav_bits / 8));
+        if (fseek(g_fp, boff, SEEK_SET) == 0) g_cur_pcm_frame = tgt;
+    }
 }
 
 static size_t io_read_cb(void *u, void *buf, size_t bytes) { return fread(buf, 1, bytes, (FILE *)u); }
@@ -348,7 +492,7 @@ static void close_track(void) {
     if (g_dec) { free(g_dec); g_dec = NULL; }
     if (g_fp) { fclose(g_fp); g_fp = NULL; }
     vmupro_audio_clear_ring_buffer();
-    g_fmt = FMT_NONE; g_playing = false; g_paused = false;
+    g_fmt = FMT_NONE; g_playing = false; g_paused = false; g_eof_reached = false;
     g_in_len = 0; g_in_pos = 0; g_samples_fed = 0; g_phase = 0; g_prev_sample = 0;
     g_bitrate_sum = 0; g_frame_cnt = 0; g_total_pcm_frames = 0; g_cur_pcm_frame = 0;
 }
@@ -364,6 +508,7 @@ static long skip_id3v2(FILE *fp) {
 }
 
 static bool open_track(const char *path) {
+    if (g_resume && g_fp && g_cur_path[0] && !g_eof_reached) update_cur_resume_pos();
     close_track();
     if (!path || !path[0]) return false;
     char norm[PATH_MAX_LEN]; normalize_path(path, norm, sizeof(norm));
@@ -393,6 +538,11 @@ static bool open_track(const char *path) {
     strncpy(g_cur_path, norm, sizeof(g_cur_path) - 1); g_cur_path[sizeof(g_cur_path) - 1] = '\0';
     strncpy(g_cur_name, base_filename(norm), sizeof(g_cur_name) - 1); g_cur_name[sizeof(g_cur_name) - 1] = '\0';
     sync_track_idx(g_cur_path);
+    if (g_resume) {
+        apply_resume_pos(g_cur_path);
+        update_cur_resume_pos();
+        save_resume_state();
+    }
     reset_audio_clock();
     g_playing = true; g_paused = false; g_ui_dirty = true;
     return true;
@@ -495,7 +645,18 @@ static void change_volume(int delta) {
 }
 static void toggle_play_pause(void) {
     if (!g_fp && g_cur_path[0]) open_track(g_cur_path);
-    else if (g_playing) { g_paused = !g_paused; if (g_paused) vmupro_audio_clear_ring_buffer(); else reset_audio_clock(); }
+    else if (g_playing) {
+        g_paused = !g_paused;
+        if (g_paused) {
+            vmupro_audio_clear_ring_buffer();
+            if (g_resume && g_fp && g_cur_path[0] && !g_eof_reached) {
+                update_cur_resume_pos();
+                save_resume_state();
+            }
+        } else {
+            reset_audio_clock();
+        }
+    }
     else if (g_cur_path[0]) open_track(g_cur_path);
     g_ui_dirty = true;
 }
@@ -527,7 +688,10 @@ static void output_pcm_chunk(int samples, int ch) {
 
 static void handle_track_eof(void) {
     if (g_loop) { seek_seconds(-999999); return; }
+    if (g_resume) clear_cur_resume_pos();
+    g_eof_reached = true;
     if (g_track_cnt > 1 || g_folder_loop) { step_track(1); return; }
+    if (g_resume) save_resume_state();
     g_playing = false; g_paused = false; g_ui_dirty = true;
 }
 
@@ -638,7 +802,7 @@ static void render_player(void) {
     if (fill_w > 0) vmupro_draw_fill_rect(11, 105, 11 + fill_w, 113, VMUPRO_COLOR_VMUGREEN);
 
     const char *p0[8] = { "<<10s", (g_playing && !g_paused) ? "Pause" : "Play", "10s>>", "Sub >", "|<Prv", "", "Nxt>|", "Exit" };
-    const char *p1[8] = { "Vol-", "Vol+", "Loop", "<Main", "Shuf", "", "Foldr", "Exit" };
+    const char *p1[8] = { "Vol-", "Vol+", "Loop", "<Main", "Shuf", "Resum", "Foldr", "Exit" };
     for (int i = 0; i < 8; i++) {
         int col = i % 4, row = i / 4, x1 = 6 + col * 58, y1 = 128 + row * 40, x2 = x1 + 54, y2 = y1 + 34;
         const char *lbl = (g_page == 0) ? p0[i] : p1[i];
@@ -647,6 +811,7 @@ static void render_player(void) {
         vmupro_color_t bg = VMUPRO_COLOR_NAVY, fg = VMUPRO_COLOR_WHITE;
         if (g_page == 1 && i == P1_LOOP) { bg = g_loop ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_loop) fg = VMUPRO_COLOR_BLACK; }
         else if (g_page == 1 && i == P1_SHUFFLE) { bg = g_shuffle ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_shuffle) fg = VMUPRO_COLOR_BLACK; }
+        else if (g_page == 1 && i == P1_RESUME) { bg = g_resume ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_resume) fg = VMUPRO_COLOR_BLACK; }
         else if (g_page == 1 && i == P1_FOLDER) { bg = g_folder_loop ? VMUPRO_COLOR_ORANGE : VMUPRO_COLOR_BLUE; if (g_folder_loop) fg = VMUPRO_COLOR_BLACK; }
         else if (sel) bg = VMUPRO_COLOR_BLUE;
         vmupro_draw_fill_rect(x1, y1, x2, y2, bg);
@@ -665,11 +830,11 @@ static void move_sel(int dcol, int drow) {
     int col = g_sel % 4, row = g_sel / 4;
     if (dcol != 0) {
         col = (col + dcol + 4) % 4;
-        if (row == 1 && col == 1) col = (col + dcol + 4) % 4;
+        if (g_page == 0 && row == 1 && col == 1) col = (col + dcol + 4) % 4;
     }
     if (drow != 0) {
         row = (row + 1) % 2;
-        if (row == 1 && col == 1) col = 0;
+        if (g_page == 0 && row == 1 && col == 1) col = 0;
     }
     g_sel = row * 4 + col;
     g_ui_dirty = true;
@@ -690,6 +855,11 @@ static void activate_selection(void) {
         else if (g_sel == P1_LOOP) { g_loop = !g_loop; }
         else if (g_sel == P1_MAIN) { g_page = 0; g_sel = P0_SUB; }
         else if (g_sel == P1_SHUFFLE) { g_shuffle = !g_shuffle; reset_shuffle_bag(); }
+        else if (g_sel == P1_RESUME) {
+            g_resume = !g_resume;
+            if (g_resume && g_fp && g_cur_path[0] && !g_eof_reached) update_cur_resume_pos();
+            save_resume_state();
+        }
         else if (g_sel == P1_FOLDER) { g_folder_loop = !g_folder_loop; reset_shuffle_bag(); }
         else if (g_sel == P1_EXIT) { g_running = false; }
     }
@@ -757,11 +927,23 @@ void app_main(void) {
 
     sync_net_clock_once();
     load_playlist_from_index();
+    load_resume_state();
     vmupro_audio_start_listen_mode();
     vmupro_start_double_buffer_renderer();
 
-    char initial_pick[PATH_MAX_LEN];
-    if (browse_for_audio(initial_pick)) open_track(initial_pick);
+    bool resumed_on_boot = false;
+    if (g_resume && g_resume_db.count > 0 && g_resume_db.entries[0].path[0]) {
+        if (vmupro_file_exists(g_resume_db.entries[0].path)) {
+            if (open_track(g_resume_db.entries[0].path)) {
+                g_paused = true; /* Remove this line if you prefer immediate auto-play on boot */
+                resumed_on_boot = true;
+            }
+        }
+    }
+    if (!resumed_on_boot) {
+        char initial_pick[PATH_MAX_LEN];
+        if (browse_for_audio(initial_pick)) open_track(initial_pick);
+    }
 
     while (g_running) {
         vmupro_btn_read();
@@ -791,6 +973,18 @@ void app_main(void) {
 
         pump_audio();
 
+        if (g_resume && g_playing && !g_paused && g_fp && !g_eof_reached) {
+            uint64_t now_r = vmupro_get_time_us();
+            if (((now_r - g_last_resume_save_us) >> 10) >= 30000) {
+                uint32_t filled = 0, total = 0;
+                vmupro_get_ringbuffer_fill_state(&filled, &total);
+                if (total == 0 || filled >= (total >> 1)) {
+                    update_cur_resume_pos();
+                    save_resume_state();
+                }
+            }
+        }
+
         if (g_sleeping) {
             uint64_t now = vmupro_get_time_us();
             if (((now - g_last_sleep_chk_us) >> 10) >= 250) {
@@ -804,6 +998,8 @@ void app_main(void) {
         vmupro_sleep_ms(8);
     }
 
+    if (g_resume && g_fp && g_cur_path[0] && !g_eof_reached) update_cur_resume_pos();
+    save_resume_state();
     close_track();
     if (g_sleeping) vmupro_set_global_brightness(g_saved_bright);
     vmupro_stop_double_buffer_renderer();
