@@ -110,6 +110,9 @@ int strncmp(const char *a, const char *b, size_t n) {
 
 #include "vmupro_sdk.h"
 
+/* Stereo Test Flag: Set to 1 to test stereo output; set to 0 to force mono */
+#define ENABLE_STEREO_TEST 1
+
 #define MP3_ROOT "/sdcard/mp3"
 #define INDEX_DIR "/sdcard/apps/WiFi Transfer"
 #define RESUME_DIR "/sdcard/apps/AudioPlayer"
@@ -849,8 +852,27 @@ static void toggle_play_pause(void) {
 }
 
 static void output_pcm_chunk(int samples, int ch) {
+#if ENABLE_STEREO_TEST
+    if (ch >= 2 && g_sample_hz == OUT_HZ) {
+        /* Discrete 44.1 kHz 16-bit Stereo Output */
+        int total_samples = samples * 2;
+        int16_t *out_ptr = g_pcm_frame;
+        if (g_vol_pct < 100) {
+            for (int i = 0; i < total_samples; i++) {
+                out_ptr[i] = (int16_t)(((int32_t)out_ptr[i] * g_vol_pct) / 100);
+            }
+        }
+        vmupro_audio_add_stream_samples(out_ptr, samples, VMUPRO_AUDIO_STEREO, true);
+        g_samples_fed += (uint32_t)samples;
+        return;
+    }
+#endif
+
+    /* Mono Downmix Path */
     if (ch >= 2) {
-        for (int i = 0; i < samples; i++) g_mono_buf[i] = (int16_t)(((int32_t)g_pcm_frame[ch * i] + (int32_t)g_pcm_frame[ch * i + 1]) >> 1);
+        for (int i = 0; i < samples; i++) {
+            g_mono_buf[i] = (int16_t)(((int32_t)g_pcm_frame[ch * i] + (int32_t)g_pcm_frame[ch * i + 1]) >> 1);
+        }
     } else {
         memcpy(g_mono_buf, g_pcm_frame, (size_t)samples * sizeof(int16_t));
     }
@@ -992,27 +1014,31 @@ static void render_player(void) {
         vmupro_draw_fill_rect(6, 26, 234, 72, VMUPRO_COLOR_NAVY);
         draw_box_outline(6, 26, 234, 72, VMUPRO_COLOR_BLUE);
 
+        /* Song Title in VMUPRO_FONT_MEDIUM (+5px taller = 18px height) */
+        vmupro_set_font(VMUPRO_FONT_MEDIUM);
         if (!g_fp || tlen <= 0) {
-            vmupro_draw_text(g_cur_name, 12, 45, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+            vmupro_draw_text(g_cur_name, 12, 40, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
         } else {
-            int tape_chars = tlen + 6;
-            if (tape_chars < 34) tape_chars = 34;
-            int off_px = (int)(scroll_px % (uint32_t)(tape_chars * 7));
-            int first_idx = off_px / 7, sub_px = off_px % 7;
-            int vis_left = 14, vis_right = 226;
+            int char_w = 11;
+            int tape_chars = tlen + 4;
+            if (tape_chars < 22) tape_chars = 22;
+            int off_px = (int)(scroll_px % (uint32_t)(tape_chars * char_w));
+            int first_idx = off_px / char_w, sub_px = off_px % char_w;
+            int vis_left = 12, vis_right = 228;
             int draw_x = vis_left - sub_px;
-            char sbuf[36];
+            char sbuf[28];
             int k = 0;
-            while (k < 34 && (draw_x + k * 7) < vis_right) {
+            while (k < 22 && (draw_x + k * char_w) < vis_right) {
                 int idx = (first_idx + k) % tape_chars;
                 sbuf[k] = (idx < tlen) ? g_cur_name[idx] : ' ';
                 k++;
             }
             sbuf[k] = '\0';
-            vmupro_draw_text(sbuf, draw_x, 45, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+            vmupro_draw_text(sbuf, draw_x, 40, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
             vmupro_draw_fill_rect(7, 27, vis_left, 71, VMUPRO_COLOR_NAVY);
             vmupro_draw_fill_rect(vis_right, 27, 233, 71, VMUPRO_COLOR_NAVY);
         }
+        vmupro_set_font(VMUPRO_FONT_SMALL);
 
         vmupro_draw_text(info_str, 10, 84, st_col, VMUPRO_COLOR_BLACK);
         char fmt_str[30]; vmupro_snprintf(fmt_str, sizeof(fmt_str), "%dHz %s", g_sample_hz, fn_short);
