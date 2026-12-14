@@ -372,7 +372,7 @@ static void reset_shuffle_bag(void) {
     if (g_track_idx >= 0 && g_track_idx < MAX_TRACKS) g_shuf_played[g_track_idx] = 1;
 }
 
-/* --- High-Efficiency 2D Run-Merging Font Engine (8x11 = +4px height over 7x7) --- */
+/* --- High-Efficiency 2D Run-Merging Font Engine (8x11 with +1px gap = 10px advance) --- */
 static void draw_char_upright_clip(unsigned char c, int char_x, int char_y, vmupro_color_t fg, int clip_x1, int clip_x2) {
     if (c < 32 || c > 126) c = ' ';
     if (c == ' ') return;
@@ -464,7 +464,7 @@ static void draw_char_flipped_clip(unsigned char c, int char_x, int char_y, vmup
                 int gx0 = 4 - c_end;
                 int gx1 = 5 - c_start;
                 int px_start = char_x + ((gx0 * 8 + 2) / 5);
-                int px_end   = char_x + ((gx1 * 8 + 2) / 5);
+                int px_end   = char_x + (((gx1 * 8 + 2) / 5);
                 if (px_end <= px_start) px_end = px_start + 1;
 
                 if (px_start < clip_x2 && px_end > clip_x1 && py_start < 240 && py_end > 0) {
@@ -490,8 +490,8 @@ static void draw_text_upright(const char *str, int x, int y, vmupro_color_t fg) 
 
     for (int i = 0; i < len; i++) {
         unsigned char c = (unsigned char)str[i];
-        int char_x = x + i * 9;
-        if (char_x > -9 && char_x < 240) {
+        int char_x = x + i * 10; /* +1px gap = 10px character advance */
+        if (char_x > -10 && char_x < 240) {
             draw_char_upright_clip(c, char_x, y, fg, 0, 240);
         }
     }
@@ -504,8 +504,8 @@ static void draw_text_flipped(const char *str, int x, int y, vmupro_color_t fg) 
 
     for (int i = 0; i < len; i++) {
         unsigned char c = (unsigned char)str[i];
-        int char_x = x + (len - 1 - i) * 9;
-        if (char_x > -9 && char_x < 240) {
+        int char_x = x + (len - 1 - i) * 10; /* +1px gap = 10px character advance */
+        if (char_x > -10 && char_x < 240) {
             draw_char_flipped_clip(c, char_x, y, fg, 0, 240);
         }
     }
@@ -782,8 +782,19 @@ static bool open_track(const char *path) {
     } else if (fmt == FMT_WAV) {
         if (!wav_open(g_fp)) { close_track(); return false; }
     }
-    strncpy(g_cur_path, norm, sizeof(g_cur_path) - 1); g_cur_path[sizeof(g_cur_path) - 1] = '\0';
-    strncpy(g_cur_name, base_filename(norm), sizeof(g_cur_name) - 1); g_cur_name[sizeof(g_cur_name) - 1] = '\0';
+    strncpy(g_cur_path, norm, sizeof(g_cur_path) - 1);
+    g_cur_path[sizeof(g_cur_path) - 1] = '\0';
+    strncpy(g_cur_name, base_filename(norm), sizeof(g_cur_name) - 1);
+    g_cur_name[sizeof(g_cur_name) - 1] = '\0';
+
+    /* Strip audio file extensions from title display (.mp3, .flac, .wav) */
+    char *dot = strrchr(g_cur_name, '.');
+    if (dot && (my_strcasecmp(dot, ".mp3") == 0 ||
+                my_strcasecmp(dot, ".flac") == 0 ||
+                my_strcasecmp(dot, ".wav") == 0)) {
+        *dot = '\0';
+    }
+
     sync_track_idx(g_cur_path);
     if (g_resume) {
         apply_resume_pos(g_cur_path);
@@ -1056,33 +1067,34 @@ static void render_player(void) {
 
     int tlen = (int)strlen(g_cur_name);
     uint32_t scroll_el_ms = (uint32_t)((now_us - g_scroll_start_us) >> 10);
-    uint32_t scroll_px = (scroll_el_ms > 600U) ? ((scroll_el_ms - 600U) / 75U) : 0U;
+    /* Faster right-to-left marquee scroll: 38ms per pixel (~26 px/s) */
+    uint32_t scroll_px = (scroll_el_ms > 500U) ? ((scroll_el_ms - 500U) / 38U) : 0U;
 
     if (!g_flipped) {
         /* ================= NORMAL ORIENTATION (Upright, Unified 8x11 Style) ================= */
 
         /* 1. STATUS BAR */
         draw_ui_text(hdr, 8, 8, VMUPRO_COLOR_VMUGREEN);
-        draw_ui_text(r_hdr, 232 - (int)strlen(r_hdr) * 9, 8, r_col);
+        draw_ui_text(r_hdr, 232 - (int)strlen(r_hdr) * 10, 8, r_col);
 
         /* 2. TRACK BOX (Cyan border + Navy inside + smooth pixel scroll right-to-left) */
         vmupro_draw_fill_rect(6, 26, 234, 72, VMUPRO_COLOR_BLUE);
         vmupro_draw_fill_rect(7, 27, 233, 71, VMUPRO_COLOR_NAVY);
 
         if (!g_fp || tlen <= 0) {
-            int tx = (240 - tlen * 9) / 2;
+            int tx = (240 - tlen * 10) / 2;
             draw_ui_text(g_cur_name, tx < 10 ? 10 : tx, 44, VMUPRO_COLOR_WHITE);
         } else {
-            int tape_chars = tlen + 5;
-            if (tape_chars < 26) tape_chars = 26;
-            int off_px = (int)(scroll_px % (uint32_t)(tape_chars * 9));
-            int first_idx = off_px / 9, sub_px = off_px % 9;
+            int tape_chars = tlen + 4;
+            if (tape_chars < 22) tape_chars = 22;
+            int off_px = (int)(scroll_px % (uint32_t)(tape_chars * 10));
+            int first_idx = off_px / 10, sub_px = off_px % 10;
             int vis_left = 12, vis_right = 228;
             int draw_x = vis_left - sub_px;
-            for (int k = 0; k < 26; k++) {
-                int char_x = draw_x + k * 9;
+            for (int k = 0; k < 24; k++) {
+                int char_x = draw_x + k * 10;
                 if (char_x >= vis_right) break;
-                if (char_x + 8 <= vis_left) continue;
+                if (char_x + 9 <= vis_left) continue;
                 int idx = (first_idx + k) % tape_chars;
                 unsigned char ch = (idx < tlen) ? (unsigned char)g_cur_name[idx] : ' ';
                 draw_char_upright_clip(ch, char_x, 44, VMUPRO_COLOR_WHITE, vis_left, vis_right);
@@ -1091,7 +1103,7 @@ static void render_player(void) {
 
         /* 3. INFO LINE */
         draw_ui_text(info_str, 10, 84, st_col);
-        draw_ui_text(fn_short, 230 - (int)strlen(fn_short) * 9, 84, VMUPRO_COLOR_GREY);
+        draw_ui_text(fn_short, 230 - (int)strlen(fn_short) * 10, 84, VMUPRO_COLOR_GREY);
 
         /* 4. PROGRESS BAR */
         vmupro_draw_fill_rect(10, 104, 230, 114, VMUPRO_COLOR_GREY);
@@ -1114,7 +1126,7 @@ static void render_player(void) {
 
             vmupro_draw_fill_rect(x1, y1, x2, y2, sel ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY);
             vmupro_draw_fill_rect(x1 + 1, y1 + 1, x2 - 1, y2 - 1, bg);
-            int lx = x1 + (54 - (int)strlen(lbl) * 9) / 2;
+            int lx = x1 + (54 - (int)strlen(lbl) * 10) / 2;
             draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg);
         }
 
@@ -1122,7 +1134,7 @@ static void render_player(void) {
         /* ================= FLIPPED ORIENTATION (Upside-Down, Unified 8x11 Style) ================= */
 
         /* 1. STATUS BAR */
-        draw_ui_text(hdr, 234 - (int)strlen(hdr) * 9, 224, VMUPRO_COLOR_VMUGREEN);
+        draw_ui_text(hdr, 234 - (int)strlen(hdr) * 10, 224, VMUPRO_COLOR_VMUGREEN);
         draw_ui_text(r_hdr, 8, 224, r_col);
 
         /* 2. TRACK BOX (Cyan border + Navy inside + smooth pixel scroll right-to-left) */
@@ -1130,17 +1142,17 @@ static void render_player(void) {
         vmupro_draw_fill_rect(7, 169, 233, 213, VMUPRO_COLOR_NAVY);
 
         if (!g_fp || tlen <= 0) {
-            int tx = (240 - tlen * 9) / 2;
+            int tx = (240 - tlen * 10) / 2;
             draw_ui_text(g_cur_name, tx < 10 ? 10 : tx, 185, VMUPRO_COLOR_WHITE);
         } else {
-            int tape_chars = tlen + 6;
-            if (tape_chars < 28) tape_chars = 28;
-            int off_px = (int)(scroll_px % (uint32_t)(tape_chars * 9));
-            int first_idx = off_px / 9, sub_px = off_px % 9;
+            int tape_chars = tlen + 4;
+            if (tape_chars < 24) tape_chars = 24;
+            int off_px = (int)(scroll_px % (uint32_t)(tape_chars * 10));
+            int first_idx = off_px / 10, sub_px = off_px % 10;
             int vis_left = 10, vis_right = 230;
-            for (int k = 0; k < 27; k++) {
-                int char_x = (vis_right - 9 + sub_px) - k * 9;
-                if (char_x + 8 <= vis_left) break;
+            for (int k = 0; k < 25; k++) {
+                int char_x = (vis_right - 10 + sub_px) - k * 10;
+                if (char_x + 9 <= vis_left) break;
                 if (char_x >= vis_right) continue;
                 int idx = (first_idx + k) % tape_chars;
                 unsigned char ch = (idx < tlen) ? (unsigned char)g_cur_name[idx] : ' ';
@@ -1149,7 +1161,7 @@ static void render_player(void) {
         }
 
         /* 3. INFO LINE */
-        draw_ui_text(info_str, 230 - (int)strlen(info_str) * 9, 146, st_col);
+        draw_ui_text(info_str, 230 - (int)strlen(info_str) * 10, 146, st_col);
         draw_ui_text(fn_short, 10, 146, VMUPRO_COLOR_GREY);
 
         /* 4. PROGRESS BAR */
@@ -1176,7 +1188,7 @@ static void render_player(void) {
 
             vmupro_draw_fill_rect(x1, y1, x2, y2, sel ? VMUPRO_COLOR_YELLOW : VMUPRO_COLOR_GREY);
             vmupro_draw_fill_rect(x1 + 1, y1 + 1, x2 - 1, y2 - 1, bg);
-            int lx = x1 + (54 - (int)strlen(lbl) * 9) / 2;
+            int lx = x1 + (54 - (int)strlen(lbl) * 10) / 2;
             draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg);
         }
     }
