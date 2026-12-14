@@ -181,7 +181,7 @@ static uint64_t g_bitrate_sum = 0;
 static uint32_t g_frame_cnt = 0, g_samples_fed = 0, g_phase = 0, g_rng = 0x12345678U;
 static int16_t g_prev_sample = 0;
 static uint64_t g_last_ui_us = 0, g_last_mode_us = 0, g_audio_clock_start_us = 0, g_vol_show_until_us = 0, g_last_sleep_chk_us = 0;
-static uint64_t g_last_resume_save_us = 0;
+static uint64_t g_last_resume_save_us = 0, g_scroll_start_us = 0;
 static uint64_t g_bot_pending_us = 0, g_bot_hold_start_us = 0, g_mode_bot_wait_us = 0, g_mode_bot_hold_us = 0;
 static int g_bot_clicks = 0, g_mode_bot_dir = 0;
 static bool g_has_net_clock = false;
@@ -376,7 +376,7 @@ static void reset_shuffle_bag(void) {
 }
 
 /* --- High-Efficiency 2D Run-Merging 180° Inverted Text Engine (8x11 = +4px height) --- */
-static void draw_char_flipped_opt(unsigned char c, int char_x, int char_y, vmupro_color_t fg) {
+static void draw_char_flipped_clip(unsigned char c, int char_x, int char_y, vmupro_color_t fg, int clip_x1, int clip_x2) {
     if (c < 32 || c > 126) c = ' ';
     if (c == ' ') return; // Zero draw calls for whitespace!
     const uint8_t *glyph = FONT5X7[c - 32];
@@ -419,9 +419,9 @@ static void draw_char_flipped_opt(unsigned char c, int char_x, int char_y, vmupr
                 int px_end   = char_x + ((gx1 * 8 + 2) / 5);
                 if (px_end <= px_start) px_end = px_start + 1;
 
-                if (px_start < 240 && px_end > 0 && py_start < 240 && py_end > 0) {
-                    if (px_start < 0) px_start = 0;
-                    if (px_end > 240) px_end = 240;
+                if (px_start < clip_x2 && px_end > clip_x1 && py_start < 240 && py_end > 0) {
+                    if (px_start < clip_x1) px_start = clip_x1;
+                    if (px_end > clip_x2) px_end = clip_x2;
                     if (py_start < 0) py_start = 0;
                     if (py_end > 240) py_end = 240;
                     vmupro_draw_fill_rect(px_start, py_start, px_end, py_end, fg);
@@ -444,7 +444,7 @@ static void draw_text_flipped(const char *str, int x, int y, vmupro_color_t fg) 
         unsigned char c = (unsigned char)str[i];
         int char_x = x + (len - 1 - i) * 9;
         if (char_x > -9 && char_x < 240) {
-            draw_char_flipped_opt(c, char_x, y, fg);
+            draw_char_flipped_clip(c, char_x, y, fg, 0, 240);
         }
     }
 }
@@ -729,6 +729,7 @@ static bool open_track(const char *path) {
         update_cur_resume_pos();
         save_resume_state();
     }
+    g_scroll_start_us = vmupro_get_time_us();
     reset_audio_clock();
     g_playing = true; g_paused = false; g_ui_dirty = true;
     return true;
@@ -975,9 +976,13 @@ static void render_player(void) {
     const char *p0[8] = { "<<10s", (g_playing && !g_paused) ? "Pause" : "Play", "10s>>", "Sub >", "|<Prv", "Flip", "Nxt>|", "Exit" };
     const char *p1[8] = { "Vol-", "Vol+", "Loop", "<Main", "Shuf", "Resum", "Foldr", "Exit" };
 
-    /* Streamlined labels in flipped mode keep command queue < 135 calls */
+    /* Streamlined labels in flipped mode keep command queue < 140 calls */
     const char *p0_f[8] = { "<<", (g_playing && !g_paused) ? "Pause" : "Play", ">>", "Sub", "|<", "Flip", ">|", "Exit" };
     const char *p1_f[8] = { "V-", "V+", "Loop", "Main", "Shuf", "Resum", "Fold", "Exit" };
+
+    int tlen = (int)strlen(g_cur_name);
+    uint32_t scroll_el_ms = (uint32_t)((now_us - g_scroll_start_us) >> 10);
+    uint32_t scroll_px = (scroll_el_ms > 600U) ? ((scroll_el_ms - 600U) / 75U) : 0U;
 
     if (!g_flipped) {
         /* ================= NORMAL ORIENTATION (Upright) ================= */
@@ -987,13 +992,26 @@ static void render_player(void) {
         vmupro_draw_fill_rect(6, 26, 234, 72, VMUPRO_COLOR_NAVY);
         draw_box_outline(6, 26, 234, 72, VMUPRO_COLOR_BLUE);
 
-        char line1[30], line2[30]; size_t nlen = strlen(g_cur_name), c1 = nlen > 28 ? 28 : nlen;
-        memcpy(line1, g_cur_name, c1); line1[c1] = '\0';
-        vmupro_draw_text(line1, 12, 34, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
-        if (nlen > 28) {
-            size_t c2 = (nlen - 28 > 28) ? 28 : (nlen - 28);
-            memcpy(line2, g_cur_name + 28, c2); line2[c2] = '\0';
-            vmupro_draw_text(line2, 12, 52, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        if (!g_fp || tlen <= 0) {
+            vmupro_draw_text(g_cur_name, 12, 45, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        } else {
+            int tape_chars = tlen + 6;
+            if (tape_chars < 34) tape_chars = 34;
+            int off_px = (int)(scroll_px % (uint32_t)(tape_chars * 7));
+            int first_idx = off_px / 7, sub_px = off_px % 7;
+            int vis_left = 14, vis_right = 226;
+            int draw_x = vis_left - sub_px;
+            char sbuf[36];
+            int k = 0;
+            while (k < 34 && (draw_x + k * 7) < vis_right) {
+                int idx = (first_idx + k) % tape_chars;
+                sbuf[k] = (idx < tlen) ? g_cur_name[idx] : ' ';
+                k++;
+            }
+            sbuf[k] = '\0';
+            vmupro_draw_text(sbuf, draw_x, 45, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+            vmupro_draw_fill_rect(7, 27, vis_left, 71, VMUPRO_COLOR_NAVY);
+            vmupro_draw_fill_rect(vis_right, 27, 233, 71, VMUPRO_COLOR_NAVY);
         }
 
         vmupro_draw_text(info_str, 10, 84, st_col, VMUPRO_COLOR_BLACK);
@@ -1029,14 +1047,28 @@ static void render_player(void) {
         draw_ui_text(hdr, 234 - (int)strlen(hdr) * 9, 224, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
         draw_ui_text(r_hdr, 8, 224, r_col, VMUPRO_COLOR_BLACK);
 
-        /* 2. TRACK BOX (Cyan border + Navy inside) */
+        /* 2. TRACK BOX (Cyan border + Navy inside + smooth pixel scroll right-to-left) */
         vmupro_draw_fill_rect(6, 168, 234, 214, VMUPRO_COLOR_BLUE);
         vmupro_draw_fill_rect(7, 169, 233, 213, VMUPRO_COLOR_NAVY);
 
-        char tline[24]; size_t tlen = strlen(g_cur_name), tc = tlen > 22 ? 22 : tlen;
-        memcpy(tline, g_cur_name, tc); tline[tc] = '\0';
-        int tx = (240 - (int)strlen(tline) * 9) / 2;
-        draw_ui_text(tline, tx < 10 ? 10 : tx, 185, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        if (!g_fp || tlen <= 0) {
+            int tx = (240 - tlen * 9) / 2;
+            draw_ui_text(g_cur_name, tx < 10 ? 10 : tx, 185, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_NAVY);
+        } else {
+            int tape_chars = tlen + 6;
+            if (tape_chars < 28) tape_chars = 28;
+            int off_px = (int)(scroll_px % (uint32_t)(tape_chars * 9));
+            int first_idx = off_px / 9, sub_px = off_px % 9;
+            int vis_left = 10, vis_right = 230;
+            for (int k = 0; k < 27; k++) {
+                int char_x = (vis_right - 9 + sub_px) - k * 9;
+                if (char_x + 8 <= vis_left) break;
+                if (char_x >= vis_right) continue;
+                int idx = (first_idx + k) % tape_chars;
+                unsigned char ch = (idx < tlen) ? (unsigned char)g_cur_name[idx] : ' ';
+                draw_char_flipped_clip(ch, char_x, 185, VMUPRO_COLOR_WHITE, vis_left, vis_right);
+            }
+        }
 
         /* 3. INFO LINE */
         draw_ui_text(info_str, 230 - (int)strlen(info_str) * 9, 146, st_col, VMUPRO_COLOR_BLACK);
