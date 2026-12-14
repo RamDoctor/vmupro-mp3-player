@@ -274,14 +274,19 @@ static void reset_shuffle_bag(void) {
 }
 
 static void flip_screen_180(void) {
-    uint16_t *fb = (uint16_t *)vmupro_get_back_fb();
-    if (!fb) return;
-    uint16_t *start = fb;
-    uint16_t *end = fb + (240 * 240 - 1);
+    uint8_t *raw = vmupro_get_back_fb();
+    if (!raw) raw = vmupro_get_back_buffer();
+    if (!raw) raw = vmupro_get_front_fb();
+    if (!raw) return;
+
+    volatile uint16_t *start = (volatile uint16_t *)raw;
+    volatile uint16_t *end = start + (240 * 240 - 1);
     while (start < end) {
         uint16_t tmp = *start;
-        *start++ = *end;
-        *end-- = tmp;
+        *start = *end;
+        *end = tmp;
+        start++;
+        end--;
     }
 }
 
@@ -837,7 +842,17 @@ static void render_player(void) {
 
     vmupro_draw_text("A:OK B:Files Mode+B:Play", 10, 220, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
 
-    if (g_flipped) flip_screen_180();
+    if (g_flipped) {
+        uint8_t *chk = vmupro_get_back_fb();
+        if (!chk) chk = vmupro_get_back_buffer();
+        if (!chk) chk = vmupro_get_front_fb();
+
+        if (chk != NULL) {
+            flip_screen_180();
+        } else {
+            vmupro_draw_text("ERR: FB PTR NULL", 10, 8, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
+        }
+    }
 
     vmupro_push_double_buffer_frame();
     g_ui_dirty = false;
