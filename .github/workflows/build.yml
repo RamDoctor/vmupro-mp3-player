@@ -1,39 +1,91 @@
-name: Build and Package VMU Pro App
+name: Build VMUPro Audio Player
 
 on:
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
     container:
-      image: espressif/idf:release-v5.1
+      image: espressif/idf:v5.4
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository with SDK submodule
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Install Packaging Utilities
+      - name: Fetch decoders (minimp3, dr_flac, libhelix-aac)
+        shell: bash
         run: |
-          apt-get update && apt-get install -y git zip python3-pip
+          mkdir -p main/helix_aac
+          curl -fsSL https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h -o main/minimp3.h
+          sed -i 's/mp3dec_scratch_t scratch;/static mp3dec_scratch_t scratch;/g' main/minimp3.h
+          curl -fsSL https://raw.githubusercontent.com/mackron/dr_libs/master/dr_flac.h -o main/dr_flac.h
+          rm -rf /tmp/audio
+          git clone --depth 1 https://github.com/earlephilhower/ESP8266Audio.git /tmp/audio
+          cp /tmp/audio/src/libhelix-aac/* main/helix_aac/
 
-      - name: Build Application
-        run: |
-          . $IDF_PATH/export.sh
-          idf.py build || (echo "=== CMAKE ERROR LOG ===" && cat build/log/* && exit 1)
+          # Provide dummy Arduino.h / pgmspace.h for Helix PROGMEM tables
+          cat << 'EOF' > main/helix_aac/Arduino.h
+          #pragma once
+          #include <stdint.h>
+          #include <stddef.h>
+          #ifndef PROGMEM
+          #define PROGMEM
+          #endif
+          #ifndef pgm_read_byte
+          #define pgm_read_byte(p) (*(const uint8_t *)(p))
+          #endif
+          #ifndef pgm_read_word
+          #define pgm_read_word(p) (*(const uint16_t *)(p))
+          #endif
+          #ifndef pgm_read_dword
+          #define pgm_read_dword(p) (*(const uint32_t *)(p))
+          #endif
+          EOF
+          cp main/helix_aac/Arduino.h main/helix_aac/pgmspace.h
 
-      - name: Package with Official VMUPro SDK Packer
+      - name: Convert icon.png to 76x76 icon.bmp
+        shell: bash
         run: |
+          python3 -m venv /tmp/iconv
+          /tmp/iconv/bin/pip install -q pillow
+          /tmp/iconv/bin/python - << 'PYEOF'
+          import os, glob
+          from PIL import Image
+          cands = ["icon.png", "icon.PNG", "assets/icon.png", "assets/icon.PNG"]
+          cands += sorted(p for p in glob.glob("*.png") + glob.glob("*.PNG"))
+          src = next((p for p in cands if os.path.exists(p)), None)
+          if src:
+              im = Image.open(src).convert("RGBA")
+              im.thumbnail((76, 76), Image.Resampling.LANCZOS)
+              cv = Image.new("RGBA", (76, 76), (0, 0, 0, 255))
+              cv.alpha_composite(im, ((76 - im.width) // 2, (76 - im.height) // 2))
+              cv.convert("RGB").save("icon.bmp", format="BMP")
+              print(f"Converted {src} -> icon.bmp")
+          else:
+              print("No PNG icon found, keeping existing icon.bmp")
+          PYEOF
+
+      - name: Build AudioPlayer (MP3+FLAC+WAV+M4A)
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          mkdir -p out
           chmod +x pack.sh
+          rm -f sdkconfig
+          idf.py set-target esp32s3
+          idf.py build
+          echo "=== CORE LIBMAIN SYMBOLS ==="
+          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a | sort -u || true
           ./pack.sh
+          cp mp3_player.vmupack out/AudioPlayer.vmupack
 
-      - name: Upload .vmupack Artifact
+      - name: Upload AudioPlayer .vmupack
         uses: actions/upload-artifact@v4
         with:
-          name: shield_remote-package
-          path: dist/*.vmupack
-          retention-days: 7
+          name: mp3-player-vmupack
+          path: "out/AudioPlayer.vmupack"
