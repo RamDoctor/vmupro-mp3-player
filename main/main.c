@@ -254,10 +254,11 @@ static const char *my_strcasestr(const char *hay, const char *needle) {
     return NULL;
 }
 
-/* Tree-aware path comparison: keeps all files in each folder contiguous
-   (files in a folder always come before its subfolders, so UTF-8/Japanese
-   files in /sdcard/mp3/ never get pushed after A-Z subfolders!) */
-static int cmp_paths_tree(const char *a, const char *b) {
+/* Natural Path Comparator:
+   1. Groups root files before subfolders.
+   2. Compares embedded digit sequences numerically (1 < 2 < 3 ... 9 < 10 < 11 ... 14 < 20).
+   3. Compares non-digits case-insensitively. */
+static int cmp_paths_natural(const char *a, const char *b) {
     while (*a && *b) {
         const char *sa = strchr(a, '/');
         const char *sb = strchr(b, '/');
@@ -266,20 +267,41 @@ static int cmp_paths_tree(const char *a, const char *b) {
         bool a_is_dir = (sa != NULL);
         bool b_is_dir = (sb != NULL);
 
-        if (a_is_dir == b_is_dir) {
-            size_t min_l = (la < lb) ? la : lb;
-            for (size_t i = 0; i < min_l; i++) {
-                char ca = (a[i] >= 'A' && a[i] <= 'Z') ? (char)(a[i] + 32) : a[i];
-                char cb = (b[i] >= 'A' && b[i] <= 'Z') ? (char)(b[i] + 32) : b[i];
-                if (ca != cb) return (unsigned char)ca - (unsigned char)cb;
-            }
-            if (la != lb) return (la < lb) ? -1 : 1;
-            if (!sa && !sb) return 0;
-            a = sa + 1;
-            b = sb + 1;
-        } else {
+        if (a_is_dir != b_is_dir) {
             return a_is_dir ? 1 : -1;
         }
+
+        const char *ea = a + la;
+        const char *eb = b + lb;
+        const char *pa = a;
+        const char *pb = b;
+
+        while (pa < ea && pb < eb) {
+            if (*pa >= '0' && *pa <= '9' && *pb >= '0' && *pb <= '9') {
+                uint64_t na = 0, nb = 0;
+                while (pa < ea && *pa >= '0' && *pa <= '9') {
+                    na = na * 10ULL + (uint64_t)(*pa - '0');
+                    pa++;
+                }
+                while (pb < eb && *pb >= '0' && *pb <= '9') {
+                    nb = nb * 10ULL + (uint64_t)(*pb - '0');
+                    pb++;
+                }
+                if (na != nb) return (na < nb) ? -1 : 1;
+            } else {
+                char ca = (*pa >= 'A' && *pa <= 'Z') ? (char)(*pa + 32) : *pa;
+                char cb = (*pb >= 'A' && *pb <= 'Z') ? (char)(*pb + 32) : *pb;
+                if (ca != cb) return (unsigned char)ca - (unsigned char)cb;
+                pa++;
+                pb++;
+            }
+        }
+        if (pa < ea) return 1;
+        if (pb < eb) return -1;
+
+        if (!sa && !sb) return 0;
+        a = sa + 1;
+        b = sb + 1;
     }
     return (unsigned char)*a - (unsigned char)*b;
 }
@@ -507,12 +529,12 @@ static void load_playlist_from_index(void) {
     if (g_track_cnt == 0) parse_index_file("/sdcard/wifi_files.txt");
     if (g_track_cnt == 0) parse_index_file("/sdcard/mp3/playlist.txt");
 
-    /* Tree-aware sort: keeps root files together and subfolder files grouped */
+    /* Natural Sort across folders & numerical titles */
     static char key[PATH_MAX_LEN];
     for (int i = 1; i < g_track_cnt; i++) {
         memcpy(key, g_tracks[i], PATH_MAX_LEN);
         int j = i - 1;
-        while (j >= 0 && cmp_paths_tree(g_tracks[j], key) > 0) {
+        while (j >= 0 && cmp_paths_natural(g_tracks[j], key) > 0) {
             memcpy(g_tracks[j + 1], g_tracks[j], PATH_MAX_LEN);
             j--;
         }
@@ -525,8 +547,25 @@ static void sync_track_idx(const char *path) {
     static char norm[PATH_MAX_LEN];
     normalize_path(path, norm, sizeof(norm));
     g_track_idx = -1;
+
+    /* Tier 1: Exact full-path match */
     for (int i = 0; i < g_track_cnt; i++) {
         if (my_strcasecmp(g_tracks[i], norm) == 0) { g_track_idx = i; g_shuf_played[i] = 1; return; }
+    }
+
+    /* Tier 2: Same folder + base filename match */
+    const char *base = base_filename(norm);
+    for (int i = 0; i < g_track_cnt; i++) {
+        if (in_same_folder(g_tracks[i], norm) && my_strcasecmp(base_filename(g_tracks[i]), base) == 0) {
+            g_track_idx = i; g_shuf_played[i] = 1; return;
+        }
+    }
+
+    /* Tier 3: Base filename match anywhere in index */
+    for (int i = 0; i < g_track_cnt; i++) {
+        if (my_strcasecmp(base_filename(g_tracks[i]), base) == 0) {
+            g_track_idx = i; g_shuf_played[i] = 1; return;
+        }
     }
 }
 
@@ -937,18 +976,19 @@ static void step_track(int dir) {
         }
     }
 
+    /* Fallback: if track wasn't found by exact path, advance naturally relative to g_cur_path */
     if (g_track_idx < 0 && g_cur_path[0]) {
         if (dir > 0) {
             for (int i = 0; i < g_track_cnt; i++) {
                 if (g_folder_loop && !in_same_folder(g_tracks[i], g_cur_path)) continue;
-                if (cmp_paths_tree(g_tracks[i], g_cur_path) > 0) {
+                if (cmp_paths_natural(g_tracks[i], g_cur_path) > 0) {
                     if (open_track(g_tracks[i])) return;
                 }
             }
         } else {
             for (int i = g_track_cnt - 1; i >= 0; i--) {
                 if (g_folder_loop && !in_same_folder(g_tracks[i], g_cur_path)) continue;
-                if (cmp_paths_tree(g_tracks[i], g_cur_path) < 0) {
+                if (cmp_paths_natural(g_tracks[i], g_cur_path) < 0) {
                     if (open_track(g_tracks[i])) return;
                 }
             }
@@ -1144,7 +1184,7 @@ static void render_player(void) {
         if (g_fmt == FMT_MP3) {
             uint32_t avg = (g_frame_cnt > 0) ? (uint32_t)__udivdi3(g_bitrate_sum, g_frame_cnt) : (uint32_t)g_bitrate;
             if (avg == 0) avg = 128;
-            long cur = g_file_pos - (g_in_len - g_in_pos); if (cur < g_audio_start) cur = g_audio_start;
+            long cur = g_file_pos - (long)(g_in_len - g_in_pos); if (cur < g_audio_start) cur = g_audio_start;
             long rem_b = ((long)g_file_size > cur) ? ((long)g_file_size - cur) : 0;
             rem_sec = (uint32_t)(rem_b / (long)(avg * 125U));
             uint32_t span = (uint32_t)(g_file_size - (size_t)g_audio_start), pos = (uint32_t)(cur - g_audio_start);
