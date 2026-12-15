@@ -192,6 +192,17 @@ static int32_t g_net_day_sec = 0;
 static uint64_t g_net_sync_us = 0;
 static resume_db_t g_resume_db;
 
+/* --- Forward Declarations --- */
+static void sync_track_idx(const char *path);
+static void parse_index_file(const char *ppath);
+static void load_playlist_from_index(void);
+static void get_clock_str(char *out, size_t max_len);
+static void sync_net_clock_once(void);
+static void reset_audio_clock(void);
+static void reset_shuffle_bag(void);
+static bool open_track(const char *path);
+static void close_track(void);
+
 /* --- 5x7 ASCII Font Table (ASCII 32 to 126, 475 bytes total) --- */
 static const uint8_t FONT5X7[95][5] = {
     {0x00, 0x00, 0x00, 0x00, 0x00}, // 32 ' '
@@ -435,6 +446,58 @@ static void draw_ui_text(const char *str, int x, int y, vmupro_color_t fg) {
         draw_text_upright(str, x, y, fg);
     } else {
         draw_text_flipped(str, x, y, fg);
+    }
+}
+
+/* --- Index & Playlist Functions (Placed above playback to avoid implicit declarations) --- */
+static void parse_index_file(const char *ppath) {
+    size_t sz = vmupro_get_file_size(ppath);
+    if (sz == (size_t)-1 || sz == 0) return;
+    if (sz > 32768) sz = 32768;
+    FILE *f = fopen(ppath, "rb");
+    if (!f) return;
+    char *buf = (char *)malloc(sz + 1);
+    if (buf) {
+        size_t n = fread(buf, 1, sz, f); buf[n] = '\0';
+        const char *p = buf; char norm[PATH_MAX_LEN];
+        while (*p && g_track_cnt < MAX_TRACKS) {
+            const char *nl = p;
+            while (*nl && *nl != '\n' && *nl != '\r') nl++;
+            size_t ll = (size_t)(nl - p);
+            if (ll > 0 && ll < PATH_MAX_LEN && detect_format(p, ll) != FMT_NONE) {
+                char tmp[PATH_MAX_LEN]; memcpy(tmp, p, ll); tmp[ll] = '\0';
+                normalize_path(tmp, norm, sizeof(norm));
+                bool dup = false;
+                for (int k = 0; k < g_track_cnt; k++) if (my_strcasecmp(g_tracks[k], norm) == 0) { dup = true; break; }
+                if (!dup) { memcpy(g_tracks[g_track_cnt], norm, strlen(norm) + 1); g_track_cnt++; }
+            }
+            p = *nl ? nl + 1 : nl;
+            while (*p == '\n' || *p == '\r') p++;
+        }
+        free(buf);
+    }
+    fclose(f);
+}
+
+static void load_playlist_from_index(void) {
+    if (!g_tracks) return;
+    g_track_cnt = 0; char ppath[128];
+    for (int pg = 1; pg <= 32 && g_track_cnt < MAX_TRACKS; pg++) {
+        if (pg == 1) vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files.txt", INDEX_DIR);
+        else vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files_%d.txt", INDEX_DIR, pg);
+        if (vmupro_get_file_size(ppath) == (size_t)-1) { if (pg == 1) continue; else break; }
+        parse_index_file(ppath);
+    }
+    if (g_track_cnt == 0) parse_index_file("/sdcard/wifi_files.txt");
+    if (g_track_cnt == 0) parse_index_file("/sdcard/mp3/playlist.txt");
+    reset_shuffle_bag();
+}
+
+static void sync_track_idx(const char *path) {
+    char norm[PATH_MAX_LEN]; normalize_path(path, norm, sizeof(norm));
+    g_track_idx = -1;
+    for (int i = 0; i < g_track_cnt; i++) {
+        if (my_strcasecmp(g_tracks[i], norm) == 0) { g_track_idx = i; g_shuf_played[i] = 1; return; }
     }
 }
 
@@ -1150,57 +1213,6 @@ static void activate_selection(void) {
         else if (g_sel == P1_EXIT) { g_running = false; }
     }
     g_ui_dirty = true;
-}
-
-static void parse_index_file(const char *ppath) {
-    size_t sz = vmupro_get_file_size(ppath);
-    if (sz == (size_t)-1 || sz == 0) return;
-    if (sz > 32768) sz = 32768;
-    FILE *f = fopen(ppath, "rb");
-    if (!f) return;
-    char *buf = (char *)malloc(sz + 1);
-    if (buf) {
-        size_t n = fread(buf, 1, sz, f); buf[n] = '\0';
-        const char *p = buf; char norm[PATH_MAX_LEN];
-        while (*p && g_track_cnt < MAX_TRACKS) {
-            const char *nl = p;
-            while (*nl && *nl != '\n' && *nl != '\r') nl++;
-            size_t ll = (size_t)(nl - p);
-            if (ll > 0 && ll < PATH_MAX_LEN && detect_format(p, ll) != FMT_NONE) {
-                char tmp[PATH_MAX_LEN]; memcpy(tmp, p, ll); tmp[ll] = '\0';
-                normalize_path(tmp, norm, sizeof(norm));
-                bool dup = false;
-                for (int k = 0; k < g_track_cnt; k++) if (my_strcasecmp(g_tracks[k], norm) == 0) { dup = true; break; }
-                if (!dup) { memcpy(g_tracks[g_track_cnt], norm, strlen(norm) + 1); g_track_cnt++; }
-            }
-            p = *nl ? nl + 1 : nl;
-            while (*p == '\n' || *p == '\r') p++;
-        }
-        free(buf);
-    }
-    fclose(f);
-}
-
-static void load_playlist_from_index(void) {
-    if (!g_tracks) return;
-    g_track_cnt = 0; char ppath[128];
-    for (int pg = 1; pg <= 32 && g_track_cnt < MAX_TRACKS; pg++) {
-        if (pg == 1) vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files.txt", INDEX_DIR);
-        else vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files_%d.txt", INDEX_DIR, pg);
-        if (vmupro_get_file_size(ppath) == (size_t)-1) { if (pg == 1) continue; else break; }
-        parse_index_file(ppath);
-    }
-    if (g_track_cnt == 0) parse_index_file("/sdcard/wifi_files.txt");
-    if (g_track_cnt == 0) parse_index_file("/sdcard/mp3/playlist.txt");
-    reset_shuffle_bag();
-}
-
-static void sync_track_idx(const char *path) {
-    char norm[PATH_MAX_LEN]; normalize_path(path, norm, sizeof(norm));
-    g_track_idx = -1;
-    for (int i = 0; i < g_track_cnt; i++) {
-        if (my_strcasecmp(g_tracks[i], norm) == 0) { g_track_idx = i; g_shuf_played[i] = 1; return; }
-    }
 }
 
 void app_main(void) {
