@@ -773,6 +773,32 @@ static bool open_track(const char *path) {
     return true;
 }
 
+static void restart_current_track(void) {
+    if (!g_fp) return;
+    if (g_fmt == FMT_MP3 && g_dec) {
+        fseek(g_fp, g_audio_start, SEEK_SET);
+        g_file_pos = g_audio_start;
+        g_in_len = 0;
+        g_in_pos = 0;
+        mp3dec_init(g_dec);
+    } else if (g_fmt == FMT_FLAC) {
+        if (g_flac) { drflac_close(g_flac); g_flac = NULL; }
+        fclose(g_fp);
+        g_fp = fopen(g_cur_path, "rb");
+        if (!g_fp) { close_track(); return; }
+        g_flac = drflac_open(io_read_cb, flac_seek_cb, flac_tell_cb, g_fp, NULL);
+        if (!g_flac) { close_track(); return; }
+        g_cur_pcm_frame = 0;
+    } else if (g_fmt == FMT_WAV) {
+        fseek(g_fp, g_wav_data_off, SEEK_SET);
+        g_cur_pcm_frame = 0;
+    }
+    g_phase = 0;
+    g_prev_sample = 0;
+    reset_audio_clock();
+    g_ui_dirty = true;
+}
+
 static void push_history(int idx) {
     if (idx < 0 || (g_hist_len > 0 && g_hist[g_hist_len - 1] == idx)) return;
     if (g_hist_len >= HIST_MAX) { for (int i = 1; i < HIST_MAX; i++) g_hist[i - 1] = g_hist[i]; g_hist_len = HIST_MAX - 1; }
@@ -823,11 +849,14 @@ static void seek_seconds(int delta_sec) {
     vmupro_audio_clear_ring_buffer();
     if (g_fmt == FMT_MP3 && g_dec) {
         int kbps = (g_bitrate > 0) ? g_bitrate : 128;
-        long target = (g_file_pos - (g_in_len - g_in_pos)) + (long)delta_sec * (long)(kbps * 125);
-        if (target < g_audio_start) target = g_audio_start;
-        long max_off = (long)g_file_size - 2048L; if (max_off < g_audio_start) max_off = g_audio_start;
+        int64_t cur = (int64_t)(g_file_pos - (g_in_len - g_in_pos));
+        int64_t target = cur + (int64_t)delta_sec * (int64_t)(kbps * 125);
+        if (target < (int64_t)g_audio_start) target = (int64_t)g_audio_start;
+        int64_t max_off = (int64_t)g_file_size - 2048LL;
+        if (max_off < (int64_t)g_audio_start) max_off = (int64_t)g_audio_start;
         if (target > max_off) target = max_off;
-        fseek(g_fp, target, SEEK_SET); g_file_pos = target; g_in_len = 0; g_in_pos = 0;
+        fseek(g_fp, (long)target, SEEK_SET);
+        g_file_pos = (long)target; g_in_len = 0; g_in_pos = 0;
         mp3dec_init(g_dec);
     } else {
         int64_t tgt = (int64_t)g_cur_pcm_frame + (int64_t)delta_sec * (int64_t)g_sample_hz;
@@ -914,7 +943,7 @@ static void output_pcm_chunk(int samples, int ch) {
 }
 
 static void handle_track_eof(void) {
-    if (g_loop) { seek_seconds(-999999); return; }
+    if (g_loop) { restart_current_track(); return; }
     if (g_resume) clear_cur_resume_pos();
     g_eof_reached = true;
     if (g_track_cnt > 1 || g_folder_loop) { step_track(1); return; }
@@ -1020,15 +1049,13 @@ static void render_player(void) {
     uint32_t scroll_px = (scroll_el_ms > 500U) ? ((scroll_el_ms - 500U) / 38U) : 0U;
 
     if (!g_flipped) {
-        draw_ui_text(hdr, 8, 8, VMUPRO_COLOR_VMUGREEN);
-        draw_ui_text(r_hdr, 232 - (int)strlen(r_hdr) * 10, 8, r_col);
-
-        vmupro_draw_fill_rect(6, 26, 234, 72, VMUPRO_COLOR_BLUE);
-        vmupro_draw_fill_rect(7, 27, 233, 71, VMUPRO_COLOR_NAVY);
+        /* 1. TRACK BOX (shifted up cleanly since header moved to bottom) */
+        vmupro_draw_fill_rect(6, 14, 234, 60, VMUPRO_COLOR_BLUE);
+        vmupro_draw_fill_rect(7, 15, 233, 59, VMUPRO_COLOR_NAVY);
 
         if (!g_fp || tlen <= 0) {
             int tx = (240 - tlen * 10) / 2;
-            draw_ui_text(g_cur_name, tx < 10 ? 10 : tx, 44, VMUPRO_COLOR_WHITE);
+            draw_ui_text(g_cur_name, tx < 10 ? 10 : tx, 32, VMUPRO_COLOR_WHITE);
         } else {
             int tape_chars = tlen + 4;
             if (tape_chars < 22) tape_chars = 22;
@@ -1042,19 +1069,22 @@ static void render_player(void) {
                 if (char_x + 9 <= vis_left) continue;
                 int idx = (first_idx + k) % tape_chars;
                 unsigned char ch = (idx < tlen) ? (unsigned char)g_cur_name[idx] : ' ';
-                draw_char_upright_clip(ch, char_x, 44, VMUPRO_COLOR_WHITE, vis_left, vis_right);
+                draw_char_upright_clip(ch, char_x, 32, VMUPRO_COLOR_WHITE, vis_left, vis_right);
             }
         }
 
-        draw_ui_text(info_str, 10, 84, st_col);
-        draw_ui_text(fn_short, 230 - (int)strlen(fn_short) * 10, 84, VMUPRO_COLOR_GREY);
+        /* 2. INFO LINE */
+        draw_ui_text(info_str, 10, 72, st_col);
+        draw_ui_text(fn_short, 230 - (int)strlen(fn_short) * 10, 72, VMUPRO_COLOR_GREY);
 
-        vmupro_draw_fill_rect(10, 104, 230, 114, VMUPRO_COLOR_GREY);
-        vmupro_draw_fill_rect(11, 105, 229, 113, VMUPRO_COLOR_BLACK);
-        if (fill_w > 0) vmupro_draw_fill_rect(11, 105, 11 + fill_w, 113, VMUPRO_COLOR_VMUGREEN);
+        /* 3. PROGRESS BAR */
+        vmupro_draw_fill_rect(10, 92, 230, 102, VMUPRO_COLOR_GREY);
+        vmupro_draw_fill_rect(11, 93, 229, 101, VMUPRO_COLOR_BLACK);
+        if (fill_w > 0) vmupro_draw_fill_rect(11, 93, 11 + fill_w, 101, VMUPRO_COLOR_VMUGREEN);
 
+        /* 4. BUTTON GRID */
         for (int i = 0; i < 8; i++) {
-            int col = i % 4, row = i / 4, x1 = 6 + col * 58, y1 = 128 + row * 40, x2 = x1 + 54, y2 = y1 + 34;
+            int col = i % 4, row = i / 4, x1 = 6 + col * 58, y1 = 116 + row * 40, x2 = x1 + 54, y2 = y1 + 34;
             const char *lbl = (g_page == 0) ? p0_labels[i] : p1_labels[i];
             if (!lbl[0]) continue;
             bool sel = (i == g_sel);
@@ -1072,16 +1102,18 @@ static void render_player(void) {
             draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg);
         }
 
-    } else {
-        draw_ui_text(hdr, 234 - (int)strlen(hdr) * 10, 224, VMUPRO_COLOR_VMUGREEN);
-        draw_ui_text(r_hdr, 8, 224, r_col);
+        /* 5. BOTTOM STATUS BAR: Time/Vol bottom-left, Playlist numbers bottom-right */
+        draw_ui_text(r_hdr, 8, 214, r_col);
+        draw_ui_text(hdr, 232 - (int)strlen(hdr) * 10, 214, VMUPRO_COLOR_VMUGREEN);
 
-        vmupro_draw_fill_rect(6, 168, 234, 214, VMUPRO_COLOR_BLUE);
-        vmupro_draw_fill_rect(7, 169, 233, 213, VMUPRO_COLOR_NAVY);
+    } else {
+        /* 1. TRACK BOX (exact 180-deg mirror of Upright) */
+        vmupro_draw_fill_rect(6, 180, 234, 226, VMUPRO_COLOR_BLUE);
+        vmupro_draw_fill_rect(7, 181, 233, 225, VMUPRO_COLOR_NAVY);
 
         if (!g_fp || tlen <= 0) {
             int tx = (240 - tlen * 10) / 2;
-            draw_ui_text(g_cur_name, tx < 10 ? 10 : tx, 185, VMUPRO_COLOR_WHITE);
+            draw_ui_text(g_cur_name, tx < 10 ? 10 : tx, 197, VMUPRO_COLOR_WHITE);
         } else {
             int tape_chars = tlen + 4;
             if (tape_chars < 24) tape_chars = 24;
@@ -1094,22 +1126,25 @@ static void render_player(void) {
                 if (char_x >= vis_right) continue;
                 int idx = (first_idx + k) % tape_chars;
                 unsigned char ch = (idx < tlen) ? (unsigned char)g_cur_name[idx] : ' ';
-                draw_char_flipped_clip(ch, char_x, 185, VMUPRO_COLOR_WHITE, vis_left, vis_right);
+                draw_char_flipped_clip(ch, char_x, 197, VMUPRO_COLOR_WHITE, vis_left, vis_right);
             }
         }
 
-        draw_ui_text(info_str, 230 - (int)strlen(info_str) * 10, 146, st_col);
-        draw_ui_text(fn_short, 10, 146, VMUPRO_COLOR_GREY);
+        /* 2. INFO LINE */
+        draw_ui_text(info_str, 230 - (int)strlen(info_str) * 10, 157, st_col);
+        draw_ui_text(fn_short, 10, 157, VMUPRO_COLOR_GREY);
 
-        vmupro_draw_fill_rect(10, 126, 230, 136, VMUPRO_COLOR_GREY);
-        vmupro_draw_fill_rect(11, 127, 229, 135, VMUPRO_COLOR_BLACK);
-        if (fill_w > 0) vmupro_draw_fill_rect(229 - fill_w, 127, 229, 135, VMUPRO_COLOR_VMUGREEN);
+        /* 3. PROGRESS BAR */
+        vmupro_draw_fill_rect(10, 138, 230, 148, VMUPRO_COLOR_GREY);
+        vmupro_draw_fill_rect(11, 139, 229, 147, VMUPRO_COLOR_BLACK);
+        if (fill_w > 0) vmupro_draw_fill_rect(229 - fill_w, 139, 229, 147, VMUPRO_COLOR_VMUGREEN);
 
+        /* 4. BUTTON GRID */
         for (int i = 0; i < 8; i++) {
             int col = i % 4, row = i / 4;
             int fc = 3 - col;
             int fr = 1 - row;
-            int x1 = 6 + fc * 58, y1 = 38 + fr * 40, x2 = x1 + 54, y2 = y1 + 34;
+            int x1 = 6 + fc * 58, y1 = 50 + fr * 40, x2 = x1 + 54, y2 = y1 + 34;
             const char *lbl = (g_page == 0) ? p0_labels[i] : p1_labels[i];
             if (!lbl[0]) continue;
             bool sel = (i == g_sel);
@@ -1126,6 +1161,10 @@ static void render_player(void) {
             int lx = x1 + (54 - (int)strlen(lbl) * 10) / 2;
             draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg);
         }
+
+        /* 5. BOTTOM STATUS BAR (in user's view): Time/Vol bottom-left, Playlist numbers bottom-right */
+        draw_ui_text(r_hdr, 232 - (int)strlen(r_hdr) * 10, 15, r_col);
+        draw_ui_text(hdr, 8, 15, VMUPRO_COLOR_VMUGREEN);
     }
 
     vmupro_push_double_buffer_frame();
