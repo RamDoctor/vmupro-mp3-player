@@ -1,4 +1,4 @@
-y/* --- START OF FILE main.c --- */
+/* --- START OF FILE main.c --- */
 
 #include <stdio.h>
 #include <stdlib.h>
