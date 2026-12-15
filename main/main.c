@@ -104,7 +104,7 @@ int strncmp(const char *a, const char *b, size_t n) {
 #define DR_FLAC_NO_CRC
 #define DR_FLAC_NO_SIMD
 #define DR_FLAC_NO_WCHAR
-#define DR_FLAC_BUFFER_SIZE 4096
+#define DR_FLAC_BUFFER_SIZE 1024
 #define DR_FLAC_IMPLEMENTATION
 #include "dr_flac.h"
 
@@ -116,7 +116,7 @@ int strncmp(const char *a, const char *b, size_t n) {
 #define RESUME_FILE "/sdcard/apps/AudioPlayer/resume.dat"
 #define RESUME_MAGIC 0x52534D31U
 #define RESUME_MAX 16
-#define MAX_TRACKS 300
+#define MAX_TRACKS 240
 #define PATH_MAX_LEN 256
 #define HIST_MAX 32
 #define IN_BUF_SIZE 8192
@@ -253,6 +253,37 @@ static const char *my_strcasestr(const char *hay, const char *needle) {
     }
     return NULL;
 }
+
+/* Tree-aware path comparison: keeps all files in each folder contiguous
+   (files in a folder always come before its subfolders, so UTF-8/Japanese
+   files in /sdcard/mp3/ never get pushed after A-Z subfolders!) */
+static int cmp_paths_tree(const char *a, const char *b) {
+    while (*a && *b) {
+        const char *sa = strchr(a, '/');
+        const char *sb = strchr(b, '/');
+        size_t la = sa ? (size_t)(sa - a) : strlen(a);
+        size_t lb = sb ? (size_t)(sb - b) : strlen(b);
+        bool a_is_dir = (sa != NULL);
+        bool b_is_dir = (sb != NULL);
+
+        if (a_is_dir == b_is_dir) {
+            size_t min_l = (la < lb) ? la : lb;
+            for (size_t i = 0; i < min_l; i++) {
+                char ca = (a[i] >= 'A' && a[i] <= 'Z') ? (char)(a[i] + 32) : a[i];
+                char cb = (b[i] >= 'A' && b[i] <= 'Z') ? (char)(b[i] + 32) : b[i];
+                if (ca != cb) return (unsigned char)ca - (unsigned char)cb;
+            }
+            if (la != lb) return (la < lb) ? -1 : 1;
+            if (!sa && !sb) return 0;
+            a = sa + 1;
+            b = sb + 1;
+        } else {
+            return a_is_dir ? 1 : -1;
+        }
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
 static int detect_format(const char *s, size_t len) {
     if (len >= 4 && my_strncasecmp(s + len - 4, ".mp3", 4) == 0) return FMT_MP3;
     if (len >= 5 && my_strncasecmp(s + len - 5, ".flac", 5) == 0) return FMT_FLAC;
@@ -437,7 +468,7 @@ static void draw_ui_text(const char *str, int x, int y, vmupro_color_t fg) {
 static void parse_index_file(const char *ppath) {
     size_t sz = vmupro_get_file_size(ppath);
     if (sz == (size_t)-1 || sz == 0) return;
-    if (sz > 32768) sz = 32768;
+    if (sz > 65536) sz = 65536;
     FILE *f = fopen(ppath, "rb");
     if (!f) return;
     char *buf = (char *)malloc(sz + 1);
@@ -476,12 +507,12 @@ static void load_playlist_from_index(void) {
     if (g_track_cnt == 0) parse_index_file("/sdcard/wifi_files.txt");
     if (g_track_cnt == 0) parse_index_file("/sdcard/mp3/playlist.txt");
 
-    /* Keep track order strictly alphabetical across folders & UTF-8 filenames */
+    /* Tree-aware sort: keeps root files together and subfolder files grouped */
     static char key[PATH_MAX_LEN];
     for (int i = 1; i < g_track_cnt; i++) {
         memcpy(key, g_tracks[i], PATH_MAX_LEN);
         int j = i - 1;
-        while (j >= 0 && my_strcasecmp(g_tracks[j], key) > 0) {
+        while (j >= 0 && cmp_paths_tree(g_tracks[j], key) > 0) {
             memcpy(g_tracks[j + 1], g_tracks[j], PATH_MAX_LEN);
             j--;
         }
@@ -616,13 +647,66 @@ static void apply_resume_pos(const char *norm) {
     }
 }
 
-static size_t io_read_cb(void *u, void *buf, size_t bytes) { return fread(buf, 1, bytes, (FILE *)u); }
-static drflac_bool32 flac_seek_cb(void *u, int off, drflac_seek_origin org) {
-    int w = (org == DRFLAC_SEEK_SET) ? SEEK_SET : ((org == DRFLAC_SEEK_CUR) ? SEEK_CUR : SEEK_END);
-    return (fseek((FILE *)u, off, w) == 0) ? DRFLAC_TRUE : DRFLAC_FALSE;
+/* --- 8 KB Heap Read-Ahead Cache for dr_flac (keeps DR_FLAC_BUFFER_SIZE at 1024 on stack!) --- */
+static size_t io_read_cb(void *u, void *buf, size_t bytes) {
+    FILE *fp = (FILE *)u;
+    uint8_t *dst = (uint8_t *)buf;
+    size_t total_read = 0;
+
+    while (total_read < bytes) {
+        int avail = g_in_len - g_in_pos;
+        if (avail > 0) {
+            size_t take = bytes - total_read;
+            if (take > (size_t)avail) take = (size_t)avail;
+            memcpy(dst + total_read, g_in_buf + g_in_pos, take);
+            g_in_pos += (int)take;
+            total_read += take;
+        } else {
+            if (bytes - total_read >= IN_BUF_SIZE) {
+                size_t rd = fread(dst + total_read, 1, bytes - total_read, fp);
+                g_file_pos += (long)rd;
+                g_in_len = 0;
+                g_in_pos = 0;
+                total_read += rd;
+                break;
+            }
+            size_t rd = fread(g_in_buf, 1, IN_BUF_SIZE, fp);
+            g_in_len = (int)rd;
+            g_in_pos = 0;
+            g_file_pos += (long)rd;
+            if (rd == 0) break;
+        }
+    }
+    return total_read;
 }
+
+static drflac_bool32 flac_seek_cb(void *u, int off, drflac_seek_origin org) {
+    FILE *fp = (FILE *)u;
+    long logical_cur = g_file_pos - (long)(g_in_len - g_in_pos);
+    long target = 0;
+    if (org == DRFLAC_SEEK_SET) target = (long)off;
+    else if (org == DRFLAC_SEEK_CUR) target = logical_cur + (long)off;
+    else target = (long)g_file_size + (long)off;
+    if (target < 0) return DRFLAC_FALSE;
+
+    long buf_start = g_file_pos - (long)g_in_len;
+    if (g_in_len > 0 && target >= buf_start && target <= g_file_pos) {
+        g_in_pos = (int)(target - buf_start);
+        return DRFLAC_TRUE;
+    }
+    if (fseek(fp, target, SEEK_SET) != 0) return DRFLAC_FALSE;
+    g_file_pos = target;
+    g_in_len = 0;
+    g_in_pos = 0;
+    return DRFLAC_TRUE;
+}
+
 static drflac_bool32 flac_tell_cb(void *u, drflac_int64 *pCur) {
-    long pos = ftell((FILE *)u); if (pos < 0) return DRFLAC_FALSE; *pCur = (drflac_int64)pos; return DRFLAC_TRUE;
+    (void)u;
+    long logical = g_file_pos - (long)(g_in_len - g_in_pos);
+    if (logical < 0) return DRFLAC_FALSE;
+    *pCur = (drflac_int64)logical;
+    return DRFLAC_TRUE;
 }
 
 /* --- Pure-Integer WAV Parser --- */
@@ -720,7 +804,7 @@ static void close_track(void) {
     if (g_fp) { fclose(g_fp); g_fp = NULL; }
     vmupro_audio_clear_ring_buffer();
     g_fmt = FMT_NONE; g_playing = false; g_paused = false; g_eof_reached = false;
-    g_in_len = 0; g_in_pos = 0; g_samples_fed = 0; g_phase = 0; g_prev_sample = 0;
+    g_in_len = 0; g_in_pos = 0; g_file_pos = 0; g_samples_fed = 0; g_phase = 0; g_prev_sample = 0;
     g_bitrate_sum = 0; g_frame_cnt = 0; g_total_pcm_frames = 0; g_cur_pcm_frame = 0;
 }
 static long skip_id3v2(FILE *fp) {
@@ -754,6 +838,7 @@ static bool open_track(const char *path) {
         mp3dec_init(g_dec); g_sample_hz = 44100; g_bitrate = 128;
     } else if (fmt == FMT_FLAC) {
         show_status_now("Opening FLAC...");
+        g_file_pos = 0; g_in_len = 0; g_in_pos = 0;
         g_flac = drflac_open(io_read_cb, flac_seek_cb, flac_tell_cb, g_fp, NULL);
         if (!g_flac || g_flac->channels == 0 || g_flac->channels > 2 || g_flac->sampleRate == 0) {
             show_status_now("FLAC open failed"); vmupro_sleep_ms(700); close_track(); return false;
@@ -801,6 +886,7 @@ static void restart_current_track(void) {
         fclose(g_fp);
         g_fp = fopen(g_cur_path, "rb");
         if (!g_fp) { close_track(); return; }
+        g_file_pos = 0; g_in_len = 0; g_in_pos = 0;
         g_flac = drflac_open(io_read_cb, flac_seek_cb, flac_tell_cb, g_fp, NULL);
         if (!g_flac) { close_track(); return; }
         g_cur_pcm_frame = 0;
@@ -851,20 +937,18 @@ static void step_track(int dir) {
         }
     }
 
-    /* If current track wasn't in the index (e.g. UTF-8 path added via Wi-Fi),
-       step alphabetically from g_cur_path rather than jumping back to index 0! */
     if (g_track_idx < 0 && g_cur_path[0]) {
         if (dir > 0) {
             for (int i = 0; i < g_track_cnt; i++) {
                 if (g_folder_loop && !in_same_folder(g_tracks[i], g_cur_path)) continue;
-                if (my_strcasecmp(g_tracks[i], g_cur_path) > 0) {
+                if (cmp_paths_tree(g_tracks[i], g_cur_path) > 0) {
                     if (open_track(g_tracks[i])) return;
                 }
             }
         } else {
             for (int i = g_track_cnt - 1; i >= 0; i--) {
                 if (g_folder_loop && !in_same_folder(g_tracks[i], g_cur_path)) continue;
-                if (my_strcasecmp(g_tracks[i], g_cur_path) < 0) {
+                if (cmp_paths_tree(g_tracks[i], g_cur_path) < 0) {
                     if (open_track(g_tracks[i])) return;
                 }
             }
@@ -1257,6 +1341,7 @@ void app_main(void) {
     vmupro_audio_start_listen_mode();
     vmupro_start_double_buffer_renderer();
 
+    static char pick_buf[PATH_MAX_LEN];
     bool resumed_on_boot = false;
     if (g_resume && g_resume_db.count > 0 && g_resume_db.entries[0].path[0]) {
         if (vmupro_file_exists(g_resume_db.entries[0].path)) {
@@ -1267,8 +1352,7 @@ void app_main(void) {
         }
     }
     if (!resumed_on_boot) {
-        char initial_pick[PATH_MAX_LEN];
-        if (browse_for_audio(initial_pick)) open_track(initial_pick);
+        if (browse_for_audio(pick_buf)) open_track(pick_buf);
     }
 
     while (g_running) {
@@ -1371,7 +1455,7 @@ void app_main(void) {
                     if (vmupro_btn_pressed(up_btn))    move_sel(0, -1);
                     if (vmupro_btn_pressed(down_btn))  move_sel(0, 1);
                     if (vmupro_btn_pressed(Btn_A))      activate_selection();
-                    if (vmupro_btn_pressed(Btn_B)) { char pk[PATH_MAX_LEN]; if (browse_for_audio(pk)) open_track(pk); }
+                    if (vmupro_btn_pressed(Btn_B)) { if (browse_for_audio(pick_buf)) open_track(pick_buf); }
                 }
             }
         }
@@ -1396,7 +1480,13 @@ void app_main(void) {
                 g_last_sleep_chk_us = now;
             }
         } else {
-            if (g_ui_dirty || ((now - g_last_ui_us) >> 10) >= 83) {
+            bool audio_low = false;
+            if (g_playing && !g_paused && g_fp) {
+                uint32_t af = 0, at = 0;
+                vmupro_get_ringbuffer_fill_state(&af, &at);
+                if (at > 0 && af < 1536) audio_low = true;
+            }
+            if (g_ui_dirty || (!audio_low && ((now - g_last_ui_us) >> 10) >= 83)) {
                 render_player();
                 pump_audio();
             }
