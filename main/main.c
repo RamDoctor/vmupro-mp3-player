@@ -1,4 +1,4 @@
-/* --- START OF FILE main.c --- */
+y/* --- START OF FILE main.c --- */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,7 +104,7 @@ int strncmp(const char *a, const char *b, size_t n) {
 #define DR_FLAC_NO_CRC
 #define DR_FLAC_NO_SIMD
 #define DR_FLAC_NO_WCHAR
-#define DR_FLAC_BUFFER_SIZE 1024
+#define DR_FLAC_BUFFER_SIZE 4096
 #define DR_FLAC_IMPLEMENTATION
 #include "dr_flac.h"
 
@@ -116,11 +116,11 @@ int strncmp(const char *a, const char *b, size_t n) {
 #define RESUME_FILE "/sdcard/apps/AudioPlayer/resume.dat"
 #define RESUME_MAGIC 0x52534D31U
 #define RESUME_MAX 16
-#define MAX_TRACKS 200
-#define PATH_MAX_LEN 160
+#define MAX_TRACKS 300
+#define PATH_MAX_LEN 256
 #define HIST_MAX 32
 #define IN_BUF_SIZE 8192
-#define PCM_CHUNK 512
+#define PCM_CHUNK 1024
 #define OUT_HZ 44100
 #define TZ_OFFSET_HOURS -5
 
@@ -443,13 +443,14 @@ static void parse_index_file(const char *ppath) {
     char *buf = (char *)malloc(sz + 1);
     if (buf) {
         size_t n = fread(buf, 1, sz, f); buf[n] = '\0';
-        const char *p = buf; char norm[PATH_MAX_LEN];
+        const char *p = buf;
+        static char norm[PATH_MAX_LEN], tmp[PATH_MAX_LEN];
         while (*p && g_track_cnt < MAX_TRACKS) {
             const char *nl = p;
             while (*nl && *nl != '\n' && *nl != '\r') nl++;
             size_t ll = (size_t)(nl - p);
             if (ll > 0 && ll < PATH_MAX_LEN && detect_format(p, ll) != FMT_NONE) {
-                char tmp[PATH_MAX_LEN]; memcpy(tmp, p, ll); tmp[ll] = '\0';
+                memcpy(tmp, p, ll); tmp[ll] = '\0';
                 normalize_path(tmp, norm, sizeof(norm));
                 bool dup = false;
                 for (int k = 0; k < g_track_cnt; k++) if (my_strcasecmp(g_tracks[k], norm) == 0) { dup = true; break; }
@@ -474,11 +475,24 @@ static void load_playlist_from_index(void) {
     }
     if (g_track_cnt == 0) parse_index_file("/sdcard/wifi_files.txt");
     if (g_track_cnt == 0) parse_index_file("/sdcard/mp3/playlist.txt");
+
+    /* Keep track order strictly alphabetical across folders & UTF-8 filenames */
+    static char key[PATH_MAX_LEN];
+    for (int i = 1; i < g_track_cnt; i++) {
+        memcpy(key, g_tracks[i], PATH_MAX_LEN);
+        int j = i - 1;
+        while (j >= 0 && my_strcasecmp(g_tracks[j], key) > 0) {
+            memcpy(g_tracks[j + 1], g_tracks[j], PATH_MAX_LEN);
+            j--;
+        }
+        memcpy(g_tracks[j + 1], key, PATH_MAX_LEN);
+    }
     reset_shuffle_bag();
 }
 
 static void sync_track_idx(const char *path) {
-    char norm[PATH_MAX_LEN]; normalize_path(path, norm, sizeof(norm));
+    static char norm[PATH_MAX_LEN];
+    normalize_path(path, norm, sizeof(norm));
     g_track_idx = -1;
     for (int i = 0; i < g_track_cnt; i++) {
         if (my_strcasecmp(g_tracks[i], norm) == 0) { g_track_idx = i; g_shuf_played[i] = 1; return; }
@@ -724,7 +738,8 @@ static bool open_track(const char *path) {
     if (g_resume && g_fp && g_cur_path[0] && !g_eof_reached) update_cur_resume_pos();
     close_track();
     if (!path || !path[0]) return false;
-    char norm[PATH_MAX_LEN]; normalize_path(path, norm, sizeof(norm));
+    static char norm[PATH_MAX_LEN];
+    normalize_path(path, norm, sizeof(norm));
     int fmt = detect_format(norm, strlen(norm));
     if (fmt == FMT_NONE) return false;
     size_t fsz = vmupro_get_file_size(norm);
@@ -835,6 +850,27 @@ static void step_track(int dir) {
             }
         }
     }
+
+    /* If current track wasn't in the index (e.g. UTF-8 path added via Wi-Fi),
+       step alphabetically from g_cur_path rather than jumping back to index 0! */
+    if (g_track_idx < 0 && g_cur_path[0]) {
+        if (dir > 0) {
+            for (int i = 0; i < g_track_cnt; i++) {
+                if (g_folder_loop && !in_same_folder(g_tracks[i], g_cur_path)) continue;
+                if (my_strcasecmp(g_tracks[i], g_cur_path) > 0) {
+                    if (open_track(g_tracks[i])) return;
+                }
+            }
+        } else {
+            for (int i = g_track_cnt - 1; i >= 0; i--) {
+                if (g_folder_loop && !in_same_folder(g_tracks[i], g_cur_path)) continue;
+                if (my_strcasecmp(g_tracks[i], g_cur_path) < 0) {
+                    if (open_track(g_tracks[i])) return;
+                }
+            }
+        }
+    }
+
     int start = (g_track_idx >= 0) ? g_track_idx : 0;
     for (int t = 0; t < g_track_cnt; t++) {
         int next = (start + dir * (t + 1)) % g_track_cnt; if (next < 0) next += g_track_cnt;
@@ -927,7 +963,7 @@ static void output_pcm_chunk(int samples, int ch) {
     if (g_sample_hz != OUT_HZ) {
         uint32_t step = (((uint32_t)g_sample_hz << 12) / (OUT_HZ >> 4));
         out_cnt = 0; uint32_t limit = (uint32_t)samples << 16;
-        while (g_phase < limit && out_cnt < 2304) {
+        while (g_phase < limit && out_cnt < 4096) {
             int idx = (int)(g_phase >> 16);
             int16_t s0 = (idx == 0) ? g_prev_sample : g_mono_buf[idx - 1], s1 = g_mono_buf[idx];
             g_resamp_buf[out_cnt++] = (int16_t)(s0 + (((int32_t)(s1 - s0) * (int32_t)(g_phase & 0xFFFF)) >> 16));
@@ -955,14 +991,14 @@ static void pump_audio(void) {
     if (!g_playing || g_paused || !g_fp) return;
     uint64_t now = vmupro_get_time_us();
     uint32_t elapsed_ms = (uint32_t)__udivdi3(now - g_audio_clock_start_us, 1000ULL);
-    uint32_t max_allowed = (uint32_t)__udivdi3((uint64_t)elapsed_ms * 441ULL, 10ULL) + 5292U;
+    uint32_t max_allowed = (uint32_t)__udivdi3((uint64_t)elapsed_ms * 441ULL, 10ULL) + 6144U;
     if (g_samples_fed >= max_allowed) return;
     uint32_t filled = 0, total = 0;
     int pct = vmupro_get_ringbuffer_fill_state(&filled, &total);
-    if (total > 0 && (total > filled ? total - filled : 0) < 1600) return;
+    if (total > 0 && (total > filled ? total - filled : 0) < 1200) return;
 
     int frames_sent = 0;
-    while (frames_sent < 2 && g_samples_fed < max_allowed) {
+    while (frames_sent < 4 && g_samples_fed < max_allowed) {
         if (g_fmt == FMT_MP3 && g_dec) {
             if (g_in_len - g_in_pos < 2048) {
                 int rem = g_in_len - g_in_pos;
@@ -990,7 +1026,7 @@ static void pump_audio(void) {
         }
         frames_sent++;
         pct = vmupro_get_ringbuffer_fill_state(&filled, &total);
-        if (total > 0 && (total > filled ? total - filled : 0) < 1600) break;
+        if (total > 0 && (total > filled ? total - filled : 0) < 1200) break;
         (void)pct;
     }
 }
@@ -1049,7 +1085,7 @@ static void render_player(void) {
     uint32_t scroll_px = (scroll_el_ms > 500U) ? ((scroll_el_ms - 500U) / 38U) : 0U;
 
     if (!g_flipped) {
-        /* 1. TRACK BOX (shifted up cleanly since header moved to bottom) */
+        /* 1. TRACK BOX */
         vmupro_draw_fill_rect(6, 14, 234, 60, VMUPRO_COLOR_BLUE);
         vmupro_draw_fill_rect(7, 15, 233, 59, VMUPRO_COLOR_NAVY);
 
@@ -1102,7 +1138,7 @@ static void render_player(void) {
             draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg);
         }
 
-        /* 5. BOTTOM STATUS BAR: Time/Vol bottom-left, Playlist numbers bottom-right */
+        /* 5. BOTTOM BAR: Time/Vol bottom-left, Playlist numbers bottom-right */
         draw_ui_text(r_hdr, 8, 214, r_col);
         draw_ui_text(hdr, 232 - (int)strlen(hdr) * 10, 214, VMUPRO_COLOR_VMUGREEN);
 
@@ -1162,7 +1198,7 @@ static void render_player(void) {
             draw_ui_text(lbl, lx < x1 + 2 ? x1 + 2 : lx, y1 + 11, fg);
         }
 
-        /* 5. BOTTOM STATUS BAR (in user's view): Time/Vol bottom-left, Playlist numbers bottom-right */
+        /* 5. BOTTOM BAR (in user's view): Time/Vol bottom-left, Playlist numbers bottom-right */
         draw_ui_text(r_hdr, 232 - (int)strlen(r_hdr) * 10, 15, r_col);
         draw_ui_text(hdr, 8, 15, VMUPRO_COLOR_VMUGREEN);
     }
@@ -1211,7 +1247,7 @@ void app_main(void) {
     g_in_buf = (uint8_t *)malloc(IN_BUF_SIZE);
     g_pcm_frame = (int16_t *)malloc(2304 * sizeof(int16_t));
     g_mono_buf = (int16_t *)malloc(1152 * sizeof(int16_t));
-    g_resamp_buf = (int16_t *)malloc(2304 * sizeof(int16_t));
+    g_resamp_buf = (int16_t *)malloc(4096 * sizeof(int16_t));
     g_tracks = (char (*)[PATH_MAX_LEN])malloc((size_t)MAX_TRACKS * PATH_MAX_LEN);
     if (!g_in_buf || !g_pcm_frame || !g_mono_buf || !g_resamp_buf || !g_tracks) return;
 
@@ -1360,9 +1396,12 @@ void app_main(void) {
                 g_last_sleep_chk_us = now;
             }
         } else {
-            if (g_ui_dirty || ((now - g_last_ui_us) >> 10) >= 83) render_player();
+            if (g_ui_dirty || ((now - g_last_ui_us) >> 10) >= 83) {
+                render_player();
+                pump_audio();
+            }
         }
-        vmupro_sleep_ms(8);
+        vmupro_sleep_ms((g_playing && !g_paused) ? 4 : 8);
     }
 
     if (g_resume && g_fp && g_cur_path[0] && !g_eof_reached) update_cur_resume_pos();
