@@ -110,9 +110,6 @@ int strncmp(const char *a, const char *b, size_t n) {
 
 #include "vmupro_sdk.h"
 
-/* Stereo Test Flag: Set to 1 to test stereo output; set to 0 to force mono */
-#define ENABLE_STEREO_TEST 1
-
 #define MP3_ROOT "/sdcard/mp3"
 #define INDEX_DIR "/sdcard/apps/WiFi Transfer"
 #define RESUME_DIR "/sdcard/apps/AudioPlayer"
@@ -890,21 +887,6 @@ static void toggle_play_pause(void) {
 }
 
 static void output_pcm_chunk(int samples, int ch) {
-#if ENABLE_STEREO_TEST
-    if (ch >= 2 && g_sample_hz == OUT_HZ) {
-        int total_samples = samples * 2;
-        int16_t *out_ptr = g_pcm_frame;
-        if (g_vol_pct < 100) {
-            for (int i = 0; i < total_samples; i++) {
-                out_ptr[i] = (int16_t)(((int32_t)out_ptr[i] * g_vol_pct) / 100);
-            }
-        }
-        vmupro_audio_add_stream_samples(out_ptr, samples, VMUPRO_AUDIO_STEREO, true);
-        g_samples_fed += (uint32_t)samples;
-        return;
-    }
-#endif
-
     if (ch >= 2) {
         for (int i = 0; i < samples; i++) {
             g_mono_buf[i] = (int16_t)(((int32_t)g_pcm_frame[ch * i] + (int32_t)g_pcm_frame[ch * i + 1]) >> 1);
