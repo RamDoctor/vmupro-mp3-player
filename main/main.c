@@ -116,8 +116,8 @@ int strncmp(const char *a, const char *b, size_t n) {
 #define RESUME_FILE "/sdcard/apps/AudioPlayer/resume.dat"
 #define RESUME_MAGIC 0x52534D31U
 #define RESUME_MAX 16
-#define MAX_TRACKS 240
-#define PATH_MAX_LEN 256
+#define MAX_TRACKS 500
+#define PATH_MAX_LEN 200
 #define HIST_MAX 32
 #define IN_BUF_SIZE 8192
 #define PCM_CHUNK 1024
@@ -254,10 +254,7 @@ static const char *my_strcasestr(const char *hay, const char *needle) {
     return NULL;
 }
 
-/* Natural Path Comparator:
-   1. Groups root files before subfolders.
-   2. Compares embedded digit sequences numerically (1 < 2 < 3 ... 9 < 10 < 11 ... 14 < 20).
-   3. Compares non-digits case-insensitively. */
+/* Natural Path Comparator: Groups root files before subfolders, compares numbers naturally */
 static int cmp_paths_natural(const char *a, const char *b) {
     while (*a && *b) {
         const char *sa = strchr(a, '/');
@@ -486,31 +483,56 @@ static void draw_ui_text(const char *str, int x, int y, vmupro_color_t fg) {
     else draw_text_flipped(str, x, y, fg);
 }
 
-/* --- Index & Playlist Functions --- */
+/* --- Robust Index & Playlist Parser --- */
 static void parse_index_file(const char *ppath) {
     size_t sz = vmupro_get_file_size(ppath);
     if (sz == (size_t)-1 || sz == 0) return;
-    if (sz > 65536) sz = 65536;
+    if (sz > 131072) sz = 131072;
     FILE *f = fopen(ppath, "rb");
     if (!f) return;
     char *buf = (char *)malloc(sz + 1);
     if (buf) {
         size_t n = fread(buf, 1, sz, f); buf[n] = '\0';
         const char *p = buf;
-        static char norm[PATH_MAX_LEN], tmp[PATH_MAX_LEN];
+        static char norm[PATH_MAX_LEN], tmp[PATH_MAX_LEN], full_norm[PATH_MAX_LEN];
         while (*p && g_track_cnt < MAX_TRACKS) {
+            /* Skip leading whitespace / blank lines / UTF-8 BOM */
+            while (*p && ((unsigned char)*p <= 32 || (unsigned char)*p == 0xEF || (unsigned char)*p == 0xBB || (unsigned char)*p == 0xBF)) p++;
+            if (!*p) break;
+
             const char *nl = p;
             while (*nl && *nl != '\n' && *nl != '\r') nl++;
             size_t ll = (size_t)(nl - p);
+            /* Trim trailing whitespace and carriage returns */
+            while (ll > 0 && ((unsigned char)p[ll - 1] <= 32)) ll--;
+
             if (ll > 0 && ll < PATH_MAX_LEN && detect_format(p, ll) != FMT_NONE) {
                 memcpy(tmp, p, ll); tmp[ll] = '\0';
                 normalize_path(tmp, norm, sizeof(norm));
+
+                /* Always ensure standard /sdcard prefix so comparisons against emubrowser match 100% */
+                if (norm[0] == '/') {
+                    if (strncmp(norm, "/sdcard", 7) == 0) {
+                        strncpy(full_norm, norm, sizeof(full_norm) - 1);
+                    } else {
+                        vmupro_snprintf(full_norm, sizeof(full_norm), "/sdcard%s", norm);
+                    }
+                } else {
+                    vmupro_snprintf(full_norm, sizeof(full_norm), "/sdcard/%s", norm);
+                }
+                full_norm[sizeof(full_norm) - 1] = '\0';
+
                 bool dup = false;
-                for (int k = 0; k < g_track_cnt; k++) if (my_strcasecmp(g_tracks[k], norm) == 0) { dup = true; break; }
-                if (!dup) { memcpy(g_tracks[g_track_cnt], norm, strlen(norm) + 1); g_track_cnt++; }
+                for (int k = 0; k < g_track_cnt; k++) {
+                    if (my_strcasecmp(g_tracks[k], full_norm) == 0) { dup = true; break; }
+                }
+                if (!dup) {
+                    strncpy(g_tracks[g_track_cnt], full_norm, PATH_MAX_LEN - 1);
+                    g_tracks[g_track_cnt][PATH_MAX_LEN - 1] = '\0';
+                    g_track_cnt++;
+                }
             }
             p = *nl ? nl + 1 : nl;
-            while (*p == '\n' || *p == '\r') p++;
         }
         free(buf);
     }
@@ -519,15 +541,26 @@ static void parse_index_file(const char *ppath) {
 
 static void load_playlist_from_index(void) {
     if (!g_tracks) return;
-    g_track_cnt = 0; char ppath[128];
+    g_track_cnt = 0;
+    char ppath[160];
+
+    /* 1. Crawl all pages from INDEX_DIR (/sdcard/apps/WiFi Transfer/) */
     for (int pg = 1; pg <= 32 && g_track_cnt < MAX_TRACKS; pg++) {
         if (pg == 1) vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files.txt", INDEX_DIR);
         else vmupro_snprintf(ppath, sizeof(ppath), "%s/wifi_files_%d.txt", INDEX_DIR, pg);
-        if (vmupro_get_file_size(ppath) == (size_t)-1) { if (pg == 1) continue; else break; }
-        parse_index_file(ppath);
+        if (vmupro_file_exists(ppath)) parse_index_file(ppath);
     }
-    if (g_track_cnt == 0) parse_index_file("/sdcard/wifi_files.txt");
-    if (g_track_cnt == 0) parse_index_file("/sdcard/mp3/playlist.txt");
+
+    /* 2. Crawl all pages from root (/sdcard/) in case index was placed there */
+    for (int pg = 1; pg <= 32 && g_track_cnt < MAX_TRACKS; pg++) {
+        if (pg == 1) vmupro_snprintf(ppath, sizeof(ppath), "/sdcard/wifi_files.txt");
+        else vmupro_snprintf(ppath, sizeof(ppath), "/sdcard/wifi_files_%d.txt", pg);
+        if (vmupro_file_exists(ppath)) parse_index_file(ppath);
+    }
+
+    /* 3. Direct playlist files */
+    if (vmupro_file_exists("/sdcard/mp3/playlist.txt")) parse_index_file("/sdcard/mp3/playlist.txt");
+    if (vmupro_file_exists("/sdcard/mp3/playlist.m3u")) parse_index_file("/sdcard/mp3/playlist.m3u");
 
     /* Natural Sort across folders & numerical titles */
     static char key[PATH_MAX_LEN];
@@ -550,22 +583,51 @@ static void sync_track_idx(const char *path) {
 
     /* Tier 1: Exact full-path match */
     for (int i = 0; i < g_track_cnt; i++) {
-        if (my_strcasecmp(g_tracks[i], norm) == 0) { g_track_idx = i; g_shuf_played[i] = 1; return; }
+        if (my_strcasecmp(g_tracks[i], norm) == 0) {
+            g_track_idx = i;
+            g_shuf_played[i] = 1;
+            return;
+        }
     }
 
     /* Tier 2: Same folder + base filename match */
     const char *base = base_filename(norm);
     for (int i = 0; i < g_track_cnt; i++) {
         if (in_same_folder(g_tracks[i], norm) && my_strcasecmp(base_filename(g_tracks[i]), base) == 0) {
-            g_track_idx = i; g_shuf_played[i] = 1; return;
+            g_track_idx = i;
+            g_shuf_played[i] = 1;
+            return;
         }
     }
 
     /* Tier 3: Base filename match anywhere in index */
     for (int i = 0; i < g_track_cnt; i++) {
         if (my_strcasecmp(base_filename(g_tracks[i]), base) == 0) {
-            g_track_idx = i; g_shuf_played[i] = 1; return;
+            g_track_idx = i;
+            g_shuf_played[i] = 1;
+            return;
         }
+    }
+
+    /* Tier 4: Dynamic Insertion! If a track was launched manually and wasn't indexed yet,
+       insert it directly into g_tracks[] in its proper sorted position */
+    if (g_track_cnt < MAX_TRACKS) {
+        int insert_at = g_track_cnt;
+        for (int i = 0; i < g_track_cnt; i++) {
+            if (cmp_paths_natural(norm, g_tracks[i]) < 0) {
+                insert_at = i;
+                break;
+            }
+        }
+        for (int j = g_track_cnt; j > insert_at; j--) {
+            memcpy(g_tracks[j], g_tracks[j - 1], PATH_MAX_LEN);
+            g_shuf_played[j] = g_shuf_played[j - 1];
+        }
+        strncpy(g_tracks[insert_at], norm, PATH_MAX_LEN - 1);
+        g_tracks[insert_at][PATH_MAX_LEN - 1] = '\0';
+        g_shuf_played[insert_at] = 1;
+        g_track_cnt++;
+        g_track_idx = insert_at;
     }
 }
 
@@ -686,7 +748,7 @@ static void apply_resume_pos(const char *norm) {
     }
 }
 
-/* --- 8 KB Heap Read-Ahead Cache for dr_flac (keeps DR_FLAC_BUFFER_SIZE at 1024 on stack!) --- */
+/* --- 8 KB Heap Read-Ahead Cache for dr_flac --- */
 static size_t io_read_cb(void *u, void *buf, size_t bytes) {
     FILE *fp = (FILE *)u;
     uint8_t *dst = (uint8_t *)buf;
